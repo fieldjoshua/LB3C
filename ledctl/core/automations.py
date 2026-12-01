@@ -4227,6 +4227,26 @@ class SlowTide(ProceduralAnimation):
         return (col * (glow * build * breathe)[..., None] * 1.9).astype(np.float32)
 
 
+class PanelTest(ProceduralAnimation):
+    """Wiring check: 8 horizontal stripes, 8 rows each, top to bottom red,
+    orange, yellow, green, cyan, blue, purple, white, plus a white column
+    down the left edge. On a correctly set-up panel you see all 8 stripes
+    in that order, full width, with the white line on the left. Which
+    stripes appear, repeat or go missing pins down address/E problems."""
+
+    COLORS = [(255, 0, 0), (255, 110, 0), (255, 230, 0), (0, 220, 0),
+              (0, 220, 220), (0, 0, 255), (170, 0, 255), (255, 255, 255)]
+
+    def generate_frame(self, time):
+        f = np.zeros((self.height, self.width, 3), np.float32)
+        band = max(1, self.height // 8)
+        for y in range(self.height):
+            f[y, :] = self.COLORS[min(y // band, 7)]
+        f *= 0.5
+        f[:, 0] = 255.0
+        return f
+
+
 # Registry of available automations
 AUTOMATION_REGISTRY = {
     'color_wave': ColorWave,
@@ -4280,6 +4300,7 @@ AUTOMATION_REGISTRY = {
     'diagonal_rain': DiagonalRain,
     'ripple_storm': RippleStorm,
     'slow_tide': SlowTide,
+    'panel_test': PanelTest,
 }
 
 
