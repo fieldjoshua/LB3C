@@ -169,6 +169,13 @@ def main() -> int:
     ap.add_argument("--pwm-lsb-ns", type=int, default=130)
     ap.add_argument("--limit-refresh", type=int, default=0,
                     help="hub75: cap panel refresh Hz (0 = unlimited)")
+    ap.add_argument("--show-refresh", action="store_true",
+                    help="hub75: print the panel's refresh rate (Hz) live. "
+                         "Under ~150 Hz tends to look flickery.")
+    ap.add_argument("--no-hardware-pulse", action="store_true",
+                    help="hub75: use software pulse timing instead of the "
+                         "Pi's PWM hardware. Only needed if onboard audio "
+                         "is still enabled; it flickers more.")
     ap.add_argument("--balance", action="append", default=[],
                     metavar="START:END:R,G,B",
                     help="per-LED white-balance gains over an LED-index range, "
@@ -400,6 +407,10 @@ def main() -> int:
             "pwm_bits": args.pwm_bits,
             "pwm_lsb_nanoseconds": args.pwm_lsb_ns,
             "limit_refresh_rate_hz": args.limit_refresh,
+            "show_refresh_rate": args.show_refresh,
+            # Hardware pulsing = steadier, faster refresh. Needs onboard
+            # audio off, which setup_pi_hub75.sh does.
+            "disable_hardware_pulsing": args.no_hardware_pulse,
             "multiplexing": args.multiplexing,
             "row_address_type": args.row_addr_type,
             "panel_type": args.panel_type,
