@@ -47,6 +47,9 @@ After=local-fs.target
 Type=simple
 EnvironmentFile=$CONF
 Environment=PYTHONUNBUFFERED=1
+# Full CPU speed while playing: frequency changes shift the panel timing.
+# (\$\$ is a literal \$ for systemd; the leading - ignores failure.)
+ExecStartPre=-/bin/sh -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > \$\$g; done'
 ExecStart=$VENV/bin/python $REPO_DIR/ledctl/play_animation.py \$LIGHTBOX_ARGS
 Restart=on-failure
 RestartSec=5
