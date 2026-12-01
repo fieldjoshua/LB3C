@@ -145,6 +145,15 @@ def main() -> int:
                          "repeats. This renders a thin strip and mirrors it "
                          "so the repeats join seamlessly (a kaleidoscope "
                          "tiling) instead of showing broken copies.")
+    ap.add_argument("--multiplexing", type=int, default=0, metavar="N",
+                    help="hub75: panel multiplexing type 0-17 (0 = normal). "
+                         "Only for panels that show a scrambled or split "
+                         "picture; try values one by one with panel_test.")
+    ap.add_argument("--row-addr-type", type=int, default=0, metavar="N",
+                    help="hub75: row addressing 0-5 (0 = normal ABCDE).")
+    ap.add_argument("--panel-type", default="", metavar="CHIP",
+                    help="hub75: driver-chip init, e.g. FM6126A or FM6127, "
+                         "for panels that stay dark or garbled otherwise.")
     ap.add_argument("--chain", type=int, default=1,
                     help="hub75: panels daisy-chained horizontally")
     ap.add_argument("--parallel", type=int, default=1)
@@ -391,6 +400,9 @@ def main() -> int:
             "pwm_bits": args.pwm_bits,
             "pwm_lsb_nanoseconds": args.pwm_lsb_ns,
             "limit_refresh_rate_hz": args.limit_refresh,
+            "multiplexing": args.multiplexing,
+            "row_address_type": args.row_addr_type,
+            "panel_type": args.panel_type,
         }})
     else:
         dev = ArduinoSerialDevice({

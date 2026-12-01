@@ -45,6 +45,11 @@ class HUB75Device(OutputDevice):
         self.disable_hardware_pulsing = hub75_config.get('disable_hardware_pulsing', True)
         self.scan_mode = hub75_config.get('scan_mode', 0)  # 0=progressive, 1=interlaced
         self.dithering = hub75_config.get('dithering', 0)  # 0=off, 1=on
+        # Panel wiring quirks (rpi-rgb-led-matrix --led-multiplexing,
+        # --led-row-addr-type, --led-panel-type). Defaults suit most panels.
+        self.multiplexing = hub75_config.get('multiplexing', 0)
+        self.row_address_type = hub75_config.get('row_address_type', 0)
+        self.panel_type = hub75_config.get('panel_type', '')
         
         # Set dimensions
         self.width = self.cols * self.chain_length
@@ -85,6 +90,10 @@ class HUB75Device(OutputDevice):
                 self.options.scan_mode = self.scan_mode
             if hasattr(self.options, 'dithering'):
                 self.options.dithering = self.dithering
+            self.options.multiplexing = int(self.multiplexing)
+            self.options.row_address_type = int(self.row_address_type)
+            if self.panel_type:
+                self.options.panel_type = self.panel_type
                 
             if self.limit_refresh_rate_hz > 0:
                 self.options.limit_refresh_rate_hz = self.limit_refresh_rate_hz
