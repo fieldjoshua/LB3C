@@ -4247,6 +4247,165 @@ class PanelTest(ProceduralAnimation):
         return f
 
 
+class NebulaMontage(ProceduralAnimation):
+    """A slow montage of real nebula photographs (Hubble, Webb, Spitzer).
+
+    Each nebula holds for `hold` seconds while it gently breathes - a slow
+    drift and zoom, a faint swell of brightness moving through the gas -
+    and its stars twinkle. Then it dissolves into the next over `fade`
+    seconds. Images live in ledctl/assets/nebulae; extra .png/.jpg files
+    dropped there join the end of the montage.
+
+    look='enhanced' (default) makes the photos more alive: richer colour
+    and contrast, deeper blacks, a soft glow that swells around the bright
+    regions, and a slow flowing motion in the gas. look='realistic' shows
+    the photographs as they are, with only the breathing and twinkling.
+    """
+
+    ORDER = ['orion', 'helix', 'carina_cliffs', 'ring', 'crab', 'veil',
+             'horsehead', 'tarantula', 'southern_ring', 'rosette', 'pillars',
+             'bubble', 'mystic_mountain', 'helix_infrared', 'flame']
+    MARGIN = 1.12        # images are kept this much larger than the frame
+    _resume = 0          # next nebula to start on (survives re-creation,
+                         # so a playlist picks up where the montage left off)
+
+    def __init__(self, width, height, fps=30, speed=1.0, hold=60.0,
+                 fade=30.0, twinkle=1.0, breathe=1.0, look='enhanced',
+                 seed=11):
+        super().__init__(width, height, fps)
+        from pathlib import Path
+        from PIL import Image
+        self.speed = speed
+        self.hold = max(float(hold), 0.0)
+        self.fade = max(float(fade), 0.1)
+        self.twinkle = twinkle
+        self.breathe = breathe
+        self.enhanced = str(look).lower() != 'realistic'
+        folder = Path(__file__).resolve().parent.parent / 'assets' / 'nebulae'
+        found = {p.stem: p for p in sorted(folder.glob('*'))
+                 if p.suffix.lower() in ('.png', '.jpg', '.jpeg')}
+        names = [n for n in self.ORDER if n in found]
+        names += [n for n in found if n not in names]
+        if not names:
+            raise RuntimeError(f"nebula_montage: no images in {folder}")
+
+        self.W2 = int(math.ceil(width * self.MARGIN))
+        self.H2 = int(math.ceil(height * self.MARGIN))
+        rng = np.random.default_rng(seed)
+        yy, xx = np.mgrid[0:self.H2, 0:self.W2].astype(np.float32)
+        # Smooth phase field: makes the brightness swell travel through
+        # the picture instead of pulsing everywhere at once.
+        u, v = xx / max(self.W2, self.H2), yy / max(self.W2, self.H2)
+        self.wave = (2.2 * np.sin(3.1 * u + 1.7 * v + 0.4)
+                     + 1.6 * np.sin(-2.3 * u + 2.9 * v + 2.0)).astype(np.float32)
+        self.wave2 = (2.0 * np.sin(2.6 * u - 2.1 * v + 1.1)
+                      + 1.8 * np.sin(1.4 * u + 3.3 * v + 4.0)).astype(np.float32)
+        self._gy, self._gx = yy, xx
+        self.imgs, self.masks, self.rates, self.phases = [], [], [], []
+        self.glows = []
+        for name in names:
+            im = Image.open(found[name]).convert('RGB')
+            sc = max(self.W2 / im.width, self.H2 / im.height)
+            rw = max(self.W2, int(math.ceil(im.width * sc)))
+            rh = max(self.H2, int(math.ceil(im.height * sc)))
+            im = im.resize((rw, rh), Image.LANCZOS)
+            x0, y0 = (rw - self.W2) // 2, (rh - self.H2) // 2
+            a = np.asarray(im.crop((x0, y0, x0 + self.W2, y0 + self.H2)),
+                           dtype=np.float32)
+            a = np.clip((a - 6.0) * (255.0 / 249.0), 0.0, 255.0)   # true black
+            wts = np.array([0.299, 0.587, 0.114], np.float32)
+            if self.enhanced:
+                # Deeper blacks and more contrast, then richer colour.
+                a = 255.0 * (a / 255.0) ** 1.18 * 1.12
+                grey = (a @ wts)[..., None]
+                a = np.clip(grey + (a - grey) * 1.4, 0.0, 255.0)
+            luma = a @ wts
+            # Stars = small points much brighter than their surroundings.
+            pad = np.pad(luma, 2, mode='edge')
+            local = sum(pad[dy:dy + self.H2, dx:dx + self.W2]
+                        for dy in range(5) for dx in range(5)) / 25.0
+            mask = np.clip((luma - local - 16.0) / 55.0, 0.0, 1.0)
+            # A few extra faint stars in the darkest parts of the frame.
+            dark = np.argwhere(luma < 22.0)
+            n_extra = min(len(dark), int(round(10 * width * height / 4096.0)))
+            if n_extra:
+                for y, x in dark[rng.choice(len(dark), n_extra, replace=False)]:
+                    a[y, x] += rng.uniform(35, 95) * np.array(
+                        [0.85, 0.9, 1.0], np.float32)
+                    mask[y, x] = 1.0
+            a = np.clip(a, 0.0, 255.0)
+            if self.enhanced:
+                # Glow: the bright regions, blurred wide, added back softly.
+                r = max(2, int(round(0.055 * max(self.W2, self.H2))))
+                g = np.maximum(a - 120.0, 0.0)
+                for axis, size in ((0, self.H2), (1, self.W2)):
+                    padw = [(0, 0)] * 3; padw[axis] = (r, r)
+                    gp = np.pad(g, padw, mode='edge')
+                    g = sum(np.take(gp, np.arange(d, d + size), axis=axis)
+                            for d in range(2 * r + 1)) / (2 * r + 1)
+                self.glows.append(g.astype(np.float32))
+            self.imgs.append(a)
+            self.masks.append(mask.astype(np.float32))
+            self.rates.append(rng.uniform(0.5, 1.9, mask.shape).astype(np.float32))
+            self.phases.append(rng.uniform(0, 2 * np.pi, mask.shape).astype(np.float32))
+        self.n = len(self.imgs)
+        self.start = NebulaMontage._resume % self.n
+        self._xs = np.arange(width, dtype=np.float32) - (width - 1) / 2.0
+        self._ys = np.arange(height, dtype=np.float32) - (height - 1) / 2.0
+
+    def _render(self, i, t):
+        b = self.breathe
+        # Twinkle: each star pixel swells and dims on its own slow clock.
+        tw = 1.0 + self.masks[i] * (0.55 * self.twinkle) * np.sin(
+            self.rates[i] * t + self.phases[i])
+        # Breathing: a faint brightness swell drifting through the gas.
+        swell = 1.0 + 0.07 * b * np.sin(2 * np.pi * t / 31.0 + self.wave)
+        src = self.imgs[i] * (tw * swell)[..., None]
+        if self.enhanced:
+            src = src + self.glows[i] * (0.40 + 0.25 * math.sin(2 * np.pi * t / 41.0 + i))
+            # Flow: nudge every point along a slowly changing field, so
+            # the gas seems to drift and billow (about a pixel either way).
+            amp = 1.3 * b * max(self.W2, self.H2) / 72.0
+            fxs = np.clip(self._gx + amp * np.sin(2 * np.pi * t / 67.0 + self.wave),
+                          0.0, self.W2 - 1.001)
+            fys = np.clip(self._gy + amp * np.cos(2 * np.pi * t / 79.0 + self.wave2),
+                          0.0, self.H2 - 1.001)
+            ix = fxs.astype(np.int32); wx = (fxs - ix)[..., None]
+            iy = fys.astype(np.int32); wy = (fys - iy)[..., None]
+            src = ((src[iy, ix] * (1 - wx) + src[iy, ix + 1] * wx) * (1 - wy)
+                   + (src[iy + 1, ix] * (1 - wx) + src[iy + 1, ix + 1] * wx) * wy)
+        # Slow zoom and drift inside the spare margin around the frame.
+        zoom = 1.08 + 0.03 * b * math.sin(2 * np.pi * t / 97.0 + i)
+        k = self.MARGIN / zoom
+        mx = (self.W2 - self.width * k) / 2.0
+        my = (self.H2 - self.height * k) / 2.0
+        sx = (self.W2 - 1) / 2.0 + self._xs * k + 0.8 * mx * b * math.sin(2 * np.pi * t / 131.0 + 2 * i)
+        sy = (self.H2 - 1) / 2.0 + self._ys * k + 0.8 * my * b * math.cos(2 * np.pi * t / 113.0 + i)
+        sx = np.clip(sx, 0.0, self.W2 - 1.001); sy = np.clip(sy, 0.0, self.H2 - 1.001)
+        x0 = sx.astype(np.int32); fx = (sx - x0)[None, :, None]
+        y0 = sy.astype(np.int32); fy = (sy - y0)[:, None, None]
+        rows = src[y0] * (1.0 - fy) + src[y0 + 1] * fy          # (h, W2, 3)
+        return rows[:, x0] * (1.0 - fx) + rows[:, x0 + 1] * fx   # (h, w, 3)
+
+    def generate_frame(self, time):
+        t = max(float(time), 0.0) * self.speed
+        slot = self.hold + self.fade
+        k = int(t // slot)
+        ph = t - k * slot
+        cur = (self.start + k) % self.n
+        NebulaMontage._resume = (cur + 1) % self.n
+        frame = self._render(cur, t)
+        if ph > self.hold:
+            a = (ph - self.hold) / self.fade
+            a = a * a * (3.0 - 2.0 * a)                        # smoothstep
+            frame = frame * (1.0 - a) + self._render((cur + 1) % self.n, t) * a
+        if t < 4.0:
+            frame = frame * (t / 4.0)                           # open from black
+        if self.enhanced:
+            frame = _knee(frame, 190.0)     # glow brightens without whiting out
+        return np.clip(frame, 0.0, 255.0).astype(np.float32)
+
+
 # Registry of available automations
 AUTOMATION_REGISTRY = {
     'color_wave': ColorWave,
@@ -4301,6 +4460,7 @@ AUTOMATION_REGISTRY = {
     'ripple_storm': RippleStorm,
     'slow_tide': SlowTide,
     'panel_test': PanelTest,
+    'nebula_montage': NebulaMontage,
 }
 
 
