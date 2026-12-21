@@ -37,21 +37,37 @@ sudo apt-get update
 sudo apt-get install -y comitup
 
 # In read-only mode NetworkManager saves a new network only to RAM. comitup
-# runs this on every state change; on CONNECTED it copies the saved Wi-Fi
-# networks onto the real (lower) filesystem that overlayroot keeps
-# read-only at /media/root-ro.
+# runs this on every state change; on CONNECTED it copies the network just
+# joined onto the real (lower) filesystem that overlayroot keeps read-only
+# at /media/root-ro - but only if it really reaches the internet. A network
+# with a sign-in/acceptance page ("captive portal") can't be used by the
+# Pi, and saving it would make the Pi rejoin it on every boot instead of
+# offering its setup hotspot. Unsaved, it's forgotten at the next power
+# cycle. Runs in the background so comitup isn't held up by the check.
 echo "==> Installing the read-only-mode Wi-Fi saver"
 sudo tee "$CALLBACK" >/dev/null <<'EOF'
 #!/bin/sh
 [ "$1" = "CONNECTED" ] || exit 0
 grep -q "overlayroot=tmpfs" /proc/cmdline || exit 0
-LOWER=/media/root-ro
-DIR=etc/NetworkManager/system-connections
-[ -d "$LOWER/$DIR" ] || exit 0
-mount -o remount,rw "$LOWER" || exit 0
-cp -a "/$DIR/." "$LOWER/$DIR/"
-sync
-mount -o remount,ro "$LOWER"
+(
+  sleep 5
+  # Real internet answers 204 with no body; a captive portal redirects.
+  code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' \
+         http://connectivitycheck.gstatic.com/generate_204 || true)
+  [ "$code" = "204" ] || { logger "lightbox-wifi: no internet ($code), not saving"; exit 0; }
+  LOWER=/media/root-ro
+  DIR=etc/NetworkManager/system-connections
+  [ -d "$LOWER/$DIR" ] || exit 0
+  mount -o remount,rw "$LOWER" || exit 0
+  # Save only the Wi-Fi connection(s) active right now.
+  nmcli -t -f TYPE,FILENAME connection show --active |
+    sed -n 's/^802-11-wireless://p' |
+    while IFS= read -r f; do
+      [ -f "$f" ] && cp -a "$f" "$LOWER/$DIR/" && logger "lightbox-wifi: saved $f"
+    done
+  sync
+  mount -o remount,ro "$LOWER"
+) >/dev/null 2>&1 &
 EOF
 sudo chown root:root "$CALLBACK"
 sudo chmod 755 "$CALLBACK"
