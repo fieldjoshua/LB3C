@@ -4247,23 +4247,101 @@ class PanelTest(ProceduralAnimation):
         return f
 
 
+# --- Nebula montage ---------------------------------------------------------
+
+_LUMA = np.array([0.299, 0.587, 0.114], np.float32)
+
+
+def _box_blur(a, r):
+    """Separable box blur of radius r pixels (edges repeated)."""
+    r = int(r)
+    if r <= 0:
+        return a
+    for axis in (0, 1):
+        pad = [(0, 0)] * a.ndim
+        pad[axis] = (r, r)
+        ap = np.pad(a, pad, mode='edge')
+        n = a.shape[axis]
+        a = sum(np.take(ap, np.arange(d, d + n), axis=axis)
+                for d in range(2 * r + 1)) / (2 * r + 1)
+    return a.astype(np.float32)
+
+
+def _dilate(a, r):
+    """Separable max filter of radius r pixels."""
+    r = int(r)
+    for axis in (0, 1):
+        pad = [(0, 0)] * a.ndim
+        pad[axis] = (r, r)
+        ap = np.pad(a, pad, mode='edge')
+        n = a.shape[axis]
+        a = np.maximum.reduce([np.take(ap, np.arange(d, d + n), axis=axis)
+                               for d in range(2 * r + 1)])
+    return a
+
+
+def _smooth(x):
+    """Smoothstep of x clamped to 0..1."""
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _grade(a, sat, gain, gamma, tint=(1.0, 1.0, 1.0)):
+    """Contrast (gamma, gain), saturation and tint for a 0..255 picture."""
+    c = 255.0 * (np.clip(a, 0.0, 255.0) / 255.0) ** gamma * gain
+    grey = (c @ _LUMA)[..., None]
+    return (np.clip(grey + (c - grey) * sat, 0.0, 255.0)
+            * np.array(tint, np.float32)).astype(np.float32)
+
+
+def _fill_behind(c, known, u):
+    """c where known ~ 1, continued smoothly into the area where known ~ 0.
+
+    Used to give a depth layer something plausible behind the layers in
+    front of it: the colours around the hole are blurred in, from the
+    nearest surroundings first, then from further out."""
+    out = np.zeros_like(c)
+    remaining = np.ones(known.shape, np.float32)
+    weighted = c * known[..., None]
+    for r in (2, 4, 8, 16):
+        r = max(1, int(round(r * u)))
+        kb = _box_blur(known, r)
+        conf = np.clip(kb / 0.25, 0.0, 1.0)
+        out += ((remaining * conf)[..., None] * _box_blur(weighted, r)
+                / np.maximum(kb, 1e-4)[..., None])
+        remaining *= 1.0 - conf
+    out += remaining[..., None] * (weighted.sum((0, 1)) / max(float(known.sum()), 1e-4))
+    return (weighted + out * (1.0 - known)[..., None]).astype(np.float32)
+
+
 class NebulaMontage(ProceduralAnimation):
     """A slow montage of real nebula photographs (Hubble, Webb, Spitzer).
 
-    Each nebula holds for `hold` seconds while it gently breathes - a slow
-    drift and zoom, a faint swell of brightness moving through the gas -
-    and its stars twinkle. Then it dissolves into the next over `fade`
-    seconds. Images live in ledctl/assets/nebulae; extra .png/.jpg files
-    dropped there join the end of the montage.
+    Each nebula holds for `hold` seconds while it gently breathes and its
+    stars twinkle, then gives way to the next over `fade` seconds. Images
+    live in ledctl/assets/nebulae; extra .png/.jpg files dropped there
+    join the end of the montage.
 
-    look='enhanced' (default) makes the photos more alive: richer colour
-    and contrast, deeper blacks and a soft glow that swells around the
-    bright regions. look='realistic' shows the photographs as they are,
-    with only the breathing and twinkling.
+    look='enhanced' (default) splits each photograph into depth layers:
+      deep  - the faint haze and the sky: dimmer, cooler, less saturated
+      mid   - the body of the gas
+      near  - the bright cores and ridges: crisp, saturated, glowing
+    plus the stars, which stay sharp and twinkle. Depth is judged from
+    broad brightness (dim = far, bright = near). The layers are stacked
+    back to front, each with its own slow breathing, and the plane of
+    focus drifts between them, so the cores soften a little while the
+    gas behind sharpens, then return. Between nebulae the layers change
+    in turn: the bright cores dissolve first, the gas and the sky
+    cross-fade beneath, and the new cores arrive last.
+    `depth` scales all of that (0 = one flat picture, 1 = default,
+    up to 1.5 = stronger separation).
+
+    look='realistic' shows the photographs as they are, with only the
+    breathing and twinkling.
 
     The picture itself holds still by default (drift=0): on a 64x64 panel,
     sliding a sharp photo by fractions of a pixel makes stars and detail
-    hop between LEDs, which reads as jitter. drift=1 turns the slow pan,
+    hop between LEDs, which reads as jitter. drift=1 turns a slow pan,
     zoom and gas flow back on.
     """
 
@@ -4273,19 +4351,21 @@ class NebulaMontage(ProceduralAnimation):
     MARGIN = 1.12        # images are kept this much larger than the frame
     _resume = 0          # next nebula to start on (survives re-creation,
                          # so a playlist picks up where the montage left off)
+    _prepared = {}       # processed pictures, so that re-creation is instant
 
     def __init__(self, width, height, fps=30, speed=1.0, hold=60.0,
                  fade=30.0, twinkle=1.0, breathe=1.0, look='enhanced',
-                 drift=0.0, seed=11):
+                 depth=1.0, drift=0.0, seed=11):
         super().__init__(width, height, fps)
         from pathlib import Path
-        from PIL import Image
         self.speed = speed
         self.hold = max(float(hold), 0.0)
         self.fade = max(float(fade), 0.1)
         self.twinkle = twinkle
         self.breathe = breathe
         self.enhanced = str(look).lower() != 'realistic'
+        self.depth = min(max(float(depth), 0.0), 1.5) if self.enhanced else 0.0
+        self.layered = self.depth > 0
         self.drift = max(float(drift), 0.0)
         # Spare picture around the frame is only needed when it moves.
         self.MARGIN = 1.12 if self.drift > 0 else 1.0
@@ -4299,6 +4379,9 @@ class NebulaMontage(ProceduralAnimation):
 
         self.W2 = int(math.ceil(width * self.MARGIN))
         self.H2 = int(math.ceil(height * self.MARGIN))
+        self._unit = max(self.W2, self.H2) / 64.0     # blur radii scale with size
+        self._extra_stars = int(round(10 * width * height / 4096.0))
+        self._seed = seed
         rng = np.random.default_rng(seed)
         yy, xx = np.mgrid[0:self.H2, 0:self.W2].astype(np.float32)
         # Smooth phase field: makes the brightness swell travel through
@@ -4309,71 +4392,209 @@ class NebulaMontage(ProceduralAnimation):
         self.wave2 = (2.0 * np.sin(2.6 * u - 2.1 * v + 1.1)
                       + 1.8 * np.sin(1.4 * u + 3.3 * v + 4.0)).astype(np.float32)
         self._gy, self._gx = yy, xx
-        self.imgs, self.masks, self.rates, self.phases = [], [], [], []
-        self.glows = []
-        for name in names:
-            im = Image.open(found[name]).convert('RGB')
-            sc = max(self.W2 / im.width, self.H2 / im.height)
-            rw = max(self.W2, int(math.ceil(im.width * sc)))
-            rh = max(self.H2, int(math.ceil(im.height * sc)))
-            im = im.resize((rw, rh), Image.LANCZOS)
-            x0, y0 = (rw - self.W2) // 2, (rh - self.H2) // 2
-            a = np.asarray(im.crop((x0, y0, x0 + self.W2, y0 + self.H2)),
-                           dtype=np.float32)
-            a = np.clip((a - 6.0) * (255.0 / 249.0), 0.0, 255.0)   # true black
-            wts = np.array([0.299, 0.587, 0.114], np.float32)
-            if self.enhanced:
-                # Deeper blacks and more contrast, then richer colour.
-                a = 255.0 * (a / 255.0) ** 1.18 * 1.12
-                grey = (a @ wts)[..., None]
-                a = np.clip(grey + (a - grey) * 1.4, 0.0, 255.0)
-            luma = a @ wts
-            # Stars = small points much brighter than their surroundings.
-            pad = np.pad(luma, 2, mode='edge')
-            local = sum(pad[dy:dy + self.H2, dx:dx + self.W2]
-                        for dy in range(5) for dx in range(5)) / 25.0
-            mask = np.clip((luma - local - 16.0) / 55.0, 0.0, 1.0)
-            # A few extra faint stars in the darkest parts of the frame.
-            dark = np.argwhere(luma < 22.0)
-            n_extra = min(len(dark), int(round(10 * width * height / 4096.0)))
-            if n_extra:
-                for y, x in dark[rng.choice(len(dark), n_extra, replace=False)]:
-                    a[y, x] += rng.uniform(35, 95) * np.array(
-                        [0.85, 0.9, 1.0], np.float32)
-                    mask[y, x] = 1.0
-            a = np.clip(a, 0.0, 255.0)
-            if self.enhanced:
-                # Glow: the bright regions, blurred wide, added back softly.
-                r = max(2, int(round(0.055 * max(self.W2, self.H2))))
-                g = np.maximum(a - 120.0, 0.0)
-                for axis, size in ((0, self.H2), (1, self.W2)):
-                    padw = [(0, 0)] * 3; padw[axis] = (r, r)
-                    gp = np.pad(g, padw, mode='edge')
-                    g = sum(np.take(gp, np.arange(d, d + size), axis=axis)
-                            for d in range(2 * r + 1)) / (2 * r + 1)
-                self.glows.append(g.astype(np.float32))
-            self.imgs.append(a)
-            self.masks.append(mask.astype(np.float32))
-            self.rates.append(rng.uniform(0.5, 1.9, mask.shape).astype(np.float32))
-            self.phases.append(rng.uniform(0, 2 * np.pi, mask.shape).astype(np.float32))
-        self.n = len(self.imgs)
+        # Every pixel has its own slow twinkle clock (only stars use it).
+        self.rate = rng.uniform(0.5, 1.9, (self.H2, self.W2)).astype(np.float32)
+        self.phase = rng.uniform(0, 2 * np.pi, (self.H2, self.W2)).astype(np.float32)
+        self._paths = [found[name] for name in names]
+        self.n = len(self._paths)
+        self.pics = [None] * self.n
         self.start = NebulaMontage._resume % self.n
+        self._pic(self.start)
         self._xs = np.arange(width, dtype=np.float32) - (width - 1) / 2.0
         self._ys = np.arange(height, dtype=np.float32) - (height - 1) / 2.0
 
-    def _render(self, i, t):
-        b = self.breathe
-        # Twinkle: each star pixel swells and dims on its own slow clock.
-        tw = 1.0 + self.masks[i] * (0.55 * self.twinkle) * np.sin(
-            self.rates[i] * t + self.phases[i])
-        # Breathing: a faint brightness swell drifting through the gas.
-        swell = 1.0 + 0.07 * b * np.sin(2 * np.pi * t / 31.0 + self.wave)
-        src = self.imgs[i] * (tw * swell)[..., None]
+    # -- preparing a picture ------------------------------------------------
+
+    def _pic(self, i):
+        """Picture i, processed on first use. Each one takes a moment on a
+        Pi, so they are prepared one at a time, shortly before they are
+        needed, instead of all at start-up."""
+        if self.pics[i] is None:
+            from PIL import Image
+            path = self._paths[i]
+            key = (str(path), path.stat().st_mtime, self.W2, self.H2,
+                   self._extra_stars, self.enhanced, self.depth, self._seed)
+            pic = NebulaMontage._prepared.get(key)
+            if pic is None:
+                im = Image.open(path).convert('RGB')
+                sc = max(self.W2 / im.width, self.H2 / im.height)
+                rw = max(self.W2, int(math.ceil(im.width * sc)))
+                rh = max(self.H2, int(math.ceil(im.height * sc)))
+                im = im.resize((rw, rh), Image.LANCZOS)
+                x0, y0 = (rw - self.W2) // 2, (rh - self.H2) // 2
+                a = np.asarray(im.crop((x0, y0, x0 + self.W2, y0 + self.H2)),
+                               dtype=np.float32)
+                a = np.clip((a - 6.0) * (255.0 / 249.0), 0.0, 255.0)   # true black
+                rng = np.random.default_rng([self._seed, i])
+                pic = self._split(a, rng) if self.layered else self._single(a, rng)
+                NebulaMontage._prepared[key] = pic
+            self.pics[i] = pic
+        return self.pics[i]
+
+    def _find_stars(self, pic, rng):
+        """(mask, soft local colour): stars are small points much brighter
+        than their surroundings. Also picks spots for a few extra faint
+        stars in the darkest parts of the frame."""
+        luma = pic @ _LUMA
+        local = _box_blur(pic, 2)
+        mask = np.clip((luma - local @ _LUMA - 16.0) / 55.0, 0.0, 1.0)
+        dark = np.argwhere(luma < 22.0)
+        n = min(len(dark), self._extra_stars)
+        extra = [(int(y), int(x), rng.uniform(35, 95) * np.array([0.85, 0.9, 1.0], np.float32))
+                 for y, x in (dark[rng.choice(len(dark), n, replace=False)] if n else [])]
+        return mask.astype(np.float32), local, extra
+
+    def _single(self, a, rng):
+        """One flat picture (look='realistic', or depth=0)."""
         if self.enhanced:
-            src = src + self.glows[i] * (0.40 + 0.25 * math.sin(2 * np.pi * t / 41.0 + i))
-        if self.drift <= 0:
-            return src                      # still picture: nothing to resample
-        b = b * self.drift
+            a = _grade(a, 1.4, 1.12, 1.18)       # deeper blacks, richer colour
+        mask, _, extra = self._find_stars(a, rng)
+        for y, x, col in extra:
+            a[y, x] += col
+            mask[y, x] = 1.0
+        a = np.clip(a, 0.0, 255.0)
+        glow = None
+        if self.enhanced:
+            # Glow: the bright regions, blurred wide, added back softly.
+            glow = _box_blur(np.maximum(a - 120.0, 0.0),
+                             max(2, int(round(3.5 * self._unit))))
+        return {'img': a, 'mask': mask, 'glow': glow}
+
+    def _split(self, a, rng):
+        """Split a photograph into deep / mid / near layers plus stars."""
+        u, k = self._unit, self.depth
+        R = lambda px: max(1, int(round(px * u)))
+        mix = lambda flat_v, layer_v: flat_v + (layer_v - flat_v) * k
+        flat = _grade(a, 1.4, 1.12, 1.18)
+        mask, local, extra = self._find_stars(flat, rng)
+        stars = np.maximum(flat - local, 0.0) * mask[..., None] * 1.25
+        for y, x, col in extra:
+            stars[y, x] += col
+        m3 = mask[..., None]
+        base = a * (1.0 - m3) + _box_blur(a, 2) * m3        # the photo without its stars
+
+        # Depth from broad brightness: dim haze is far, bright structure is
+        # near. Thin bright filaments count as much as broad glows (dilate
+        # first), so a nebula's outer wisps stay with it.
+        ls = _box_blur(_dilate(base @ _LUMA, R(2)), R(2))
+        lo, hi = np.percentile(ls, 30), np.percentile(ls, 93)
+        d = np.clip((ls - lo) / max(hi - lo, 12.0), 0.0, 1.0)
+        a_mid = _smooth((d - 0.10) / 0.30)      # matte: everything nearer than deep
+        a_near = _smooth((d - 0.55) / 0.35)     # matte: the near layer
+        am, an = a_mid[..., None], a_near[..., None]
+
+        # Each layer gets its own grade: far = dim, cool, washed out;
+        # near = saturated and crisp.
+        near_t = _grade(base, mix(1.4, 1.6), 1.12, mix(1.18, 1.15))
+        near_t = np.clip(near_t + 0.5 * k * (near_t - _box_blur(near_t, 1)), 0.0, 255.0)
+        mid_t = _grade(base, mix(1.4, 1.25), mix(1.12, 1.04), 1.18)
+        deep_t = _grade(base, mix(1.4, 1.1), mix(1.12, 0.92), mix(1.18, 1.2),
+                        (mix(1.0, 0.96), mix(1.0, 0.99), mix(1.0, 1.05)))
+        lower_t = deep_t * (1.0 - am) + mid_t * am           # picture without its near layer
+        whole = lower_t * (1.0 - an) + near_t * an
+
+        # Each layer must look right by itself, so the layers in front can
+        # fade or blur away without leaving an outline: continue the sky
+        # behind the gas, and the gas behind the bright cores. The mid and
+        # near layers then hold exactly what must be added (premultiplied
+        # by their mattes) for the stack to rebuild the whole picture.
+        deep = _fill_behind(deep_t, 1.0 - _smooth(a_mid / 0.15), u)
+        mid = np.maximum(lower_t - deep * (1.0 - am), 0.0)
+        mid = _fill_behind(mid, 1.0 - _smooth(a_near / 0.15), u)
+        near = np.maximum(whole - (deep * (1.0 - am) + mid) * (1.0 - an), 0.0)
+
+        def soft(p):          # out of focus: softer, a little duller and dimmer
+            b = _box_blur(p, R(2))
+            if b.ndim == 3:
+                grey = (b @ _LUMA)[..., None]
+                b = (grey + (b - grey) * 0.9) * 0.95
+            return b.astype(np.float32)
+
+        return {
+            'deep': (deep, soft(deep)),
+            'mid': (mid.astype(np.float32), soft(mid), a_mid, soft(a_mid)),
+            'near': (near.astype(np.float32), soft(near), a_near, soft(a_near)),
+            'stars': (stars * (1.0 - am)).astype(np.float32),         # sky stars
+            'sparks_mid': (stars * am * (1.0 - an)).astype(np.float32),   # bright knots
+            'sparks_near': (stars * an).astype(np.float32),               # in the gas
+            'glow': _box_blur(np.maximum(flat - 120.0, 0.0) * an, R(4)),
+        }
+
+    # -- drawing ------------------------------------------------------------
+
+    def _flat(self, i, t):
+        """One un-layered picture at time t."""
+        pic = self._pic(i)
+        # Twinkle: each star pixel swells and dims on its own slow clock.
+        tw = 1.0 + pic['mask'] * (0.55 * self.twinkle) * np.sin(self.rate * t + self.phase)
+        # Breathing: a faint brightness swell drifting through the gas.
+        swell = 1.0 + 0.07 * self.breathe * np.sin(2 * np.pi * t / 31.0 + self.wave)
+        src = pic['img'] * (tw * swell)[..., None]
+        if pic['glow'] is not None:
+            src = src + pic['glow'] * (0.40 + 0.25 * math.sin(2 * np.pi * t / 41.0))
+        return src
+
+    def _layered(self, cur, nxt, p, t):
+        """The layer stack at time t. p is None while a nebula holds, or
+        0..1 through the change from picture `cur` to picture `nxt`."""
+        b, k = self.breathe, min(self.depth, 1.0)
+        # Rack focus: the plane of sharpness drifts from the bright cores
+        # (1) back toward the haze (0) and returns, about once a minute.
+        phi = 0.68 + 0.32 * math.cos(2 * np.pi * t / 57.0)
+        sharp = lambda z: 1.0 - min(1.0, 1.25 * abs(z - phi)) * k
+        s_near, s_mid, s_deep = max(sharp(1.0), 0.4), sharp(0.5), sharp(0.0)
+        # Each layer breathes on its own clock.
+        g_near = 1.0 + 0.09 * b * math.sin(2 * np.pi * t / 29.0)
+        g_mid = 1.0 + 0.06 * b * math.sin(2 * np.pi * t / 43.0 + 2.0)
+        g_deep = 1.0 + 0.10 * b * math.sin(2 * np.pi * t / 71.0 + 4.0)
+        swell = (1.0 + 0.07 * b * np.sin(2 * np.pi * t / 31.0 + self.wave))[..., None]
+
+        A = self._pic(cur)
+        if p is None:
+            deeps = mids = nears = [(A, 1.0)]
+        else:
+            # The layers change in turn: bright cores go first, the gas and
+            # the sky cross-fade beneath, and the new cores arrive last.
+            B = self._pic(nxt)
+            x = float(_smooth((p - 0.25) / 0.5))
+            deeps = [(A, 1.0 - x), (B, x)]
+            mids = [(A, 1.0 - float(_smooth((p - 0.15) / 0.55))),
+                    (B, float(_smooth((p - 0.30) / 0.55)))]
+            nears = [(A, 1.0 - float(_smooth(p / 0.4))),
+                     (B, float(_smooth((p - 0.6) / 0.4)))]
+
+        shape = (self.H2, self.W2, 3)
+        out = np.zeros(shape, np.float32)
+        stars = np.zeros(shape, np.float32)
+        sparks = np.zeros(shape, np.float32)
+        glow = np.zeros(shape, np.float32)
+        for pic, m in deeps:
+            if m > 0.002:
+                sh, so = pic['deep']
+                out += sh * (s_deep * g_deep * m) + so * ((1.0 - s_deep) * g_deep * m)
+                stars += pic['stars'] * m
+        for key, layers, s, g in (('mid', mids, s_mid, g_mid), ('near', nears, s_near, g_near)):
+            for pic, m in layers:
+                if m <= 0.002:
+                    continue
+                sh, so, al_sh, al_so = pic[key]
+                alpha = (al_sh * s + al_so * (1.0 - s)) * m
+                light = sh * (s * g * m) + so * ((1.0 - s) * g * m)
+                if key == 'mid':
+                    light = light * swell
+                else:
+                    glow += pic['glow'] * m
+                out = out * (1.0 - alpha)[..., None] + light       # "over"
+                sparks += pic['sparks_' + key] * m
+        tw = (0.55 * self.twinkle) * np.sin(self.rate * t + self.phase)
+        out += stars * ((1.0 + tw) * (0.75 + 0.25 * s_deep))[..., None]
+        out += sparks * (1.0 + 0.5 * tw)[..., None]
+        out += glow * (0.40 + 0.25 * math.sin(2 * np.pi * t / 41.0))
+        return out
+
+    def _resample(self, src, t):
+        """Slow flow, zoom and drift (only with drift > 0)."""
+        b = self.breathe * self.drift
         if self.enhanced:
             # Flow: nudge every point along a slowly changing field, so
             # the gas seems to drift and billow (about a pixel either way).
@@ -4387,12 +4608,12 @@ class NebulaMontage(ProceduralAnimation):
             src = ((src[iy, ix] * (1 - wx) + src[iy, ix + 1] * wx) * (1 - wy)
                    + (src[iy + 1, ix] * (1 - wx) + src[iy + 1, ix + 1] * wx) * wy)
         # Slow zoom and drift inside the spare margin around the frame.
-        zoom = 1.08 + 0.03 * b * math.sin(2 * np.pi * t / 97.0 + i)
+        zoom = 1.08 + 0.03 * b * math.sin(2 * np.pi * t / 97.0)
         k = self.MARGIN / zoom
         mx = (self.W2 - self.width * k) / 2.0
         my = (self.H2 - self.height * k) / 2.0
-        sx = (self.W2 - 1) / 2.0 + self._xs * k + 0.8 * mx * b * math.sin(2 * np.pi * t / 131.0 + 2 * i)
-        sy = (self.H2 - 1) / 2.0 + self._ys * k + 0.8 * my * b * math.cos(2 * np.pi * t / 113.0 + i)
+        sx = (self.W2 - 1) / 2.0 + self._xs * k + 0.8 * mx * b * math.sin(2 * np.pi * t / 131.0)
+        sy = (self.H2 - 1) / 2.0 + self._ys * k + 0.8 * my * b * math.cos(2 * np.pi * t / 113.0)
         sx = np.clip(sx, 0.0, self.W2 - 1.001); sy = np.clip(sy, 0.0, self.H2 - 1.001)
         x0 = sx.astype(np.int32); fx = (sx - x0)[None, :, None]
         y0 = sy.astype(np.int32); fy = (sy - y0)[:, None, None]
@@ -4405,12 +4626,20 @@ class NebulaMontage(ProceduralAnimation):
         k = int(t // slot)
         ph = t - k * slot
         cur = (self.start + k) % self.n
-        NebulaMontage._resume = (cur + 1) % self.n
-        frame = self._render(cur, t)
-        if ph > self.hold:
-            a = (ph - self.hold) / self.fade
-            a = a * a * (3.0 - 2.0 * a)                        # smoothstep
-            frame = frame * (1.0 - a) + self._render((cur + 1) % self.n, t) * a
+        nxt = (cur + 1) % self.n
+        NebulaMontage._resume = nxt
+        p = (ph - self.hold) / self.fade if ph > self.hold else None
+        if p is None and ph > 1.0:
+            self._pic(nxt)      # get the next picture ready while this one holds
+        if self.layered:
+            frame = self._layered(cur, nxt, p, t)
+        else:
+            frame = self._flat(cur, t)
+            if p is not None:
+                a = float(_smooth(p))
+                frame = frame * (1.0 - a) + self._flat(nxt, t) * a
+        if self.drift > 0:
+            frame = self._resample(frame, t)
         if t < 4.0:
             frame = frame * (t / 4.0)                           # open from black
         if self.enhanced:
