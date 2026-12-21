@@ -4257,9 +4257,14 @@ class NebulaMontage(ProceduralAnimation):
     dropped there join the end of the montage.
 
     look='enhanced' (default) makes the photos more alive: richer colour
-    and contrast, deeper blacks, a soft glow that swells around the bright
-    regions, and a slow flowing motion in the gas. look='realistic' shows
-    the photographs as they are, with only the breathing and twinkling.
+    and contrast, deeper blacks and a soft glow that swells around the
+    bright regions. look='realistic' shows the photographs as they are,
+    with only the breathing and twinkling.
+
+    The picture itself holds still by default (drift=0): on a 64x64 panel,
+    sliding a sharp photo by fractions of a pixel makes stars and detail
+    hop between LEDs, which reads as jitter. drift=1 turns the slow pan,
+    zoom and gas flow back on.
     """
 
     ORDER = ['orion', 'helix', 'carina_cliffs', 'ring', 'crab', 'veil',
@@ -4271,7 +4276,7 @@ class NebulaMontage(ProceduralAnimation):
 
     def __init__(self, width, height, fps=30, speed=1.0, hold=60.0,
                  fade=30.0, twinkle=1.0, breathe=1.0, look='enhanced',
-                 seed=11):
+                 drift=0.0, seed=11):
         super().__init__(width, height, fps)
         from pathlib import Path
         from PIL import Image
@@ -4281,6 +4286,9 @@ class NebulaMontage(ProceduralAnimation):
         self.twinkle = twinkle
         self.breathe = breathe
         self.enhanced = str(look).lower() != 'realistic'
+        self.drift = max(float(drift), 0.0)
+        # Spare picture around the frame is only needed when it moves.
+        self.MARGIN = 1.12 if self.drift > 0 else 1.0
         folder = Path(__file__).resolve().parent.parent / 'assets' / 'nebulae'
         found = {p.stem: p for p in sorted(folder.glob('*'))
                  if p.suffix.lower() in ('.png', '.jpg', '.jpeg')}
@@ -4363,6 +4371,10 @@ class NebulaMontage(ProceduralAnimation):
         src = self.imgs[i] * (tw * swell)[..., None]
         if self.enhanced:
             src = src + self.glows[i] * (0.40 + 0.25 * math.sin(2 * np.pi * t / 41.0 + i))
+        if self.drift <= 0:
+            return src                      # still picture: nothing to resample
+        b = b * self.drift
+        if self.enhanced:
             # Flow: nudge every point along a slowly changing field, so
             # the gas seems to drift and billow (about a pixel either way).
             amp = 1.3 * b * max(self.W2, self.H2) / 72.0
