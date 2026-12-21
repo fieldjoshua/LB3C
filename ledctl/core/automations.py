@@ -4322,22 +4322,24 @@ class NebulaMontage(ProceduralAnimation):
     live in ledctl/assets/nebulae; extra .png/.jpg files dropped there
     join the end of the montage.
 
-    look='enhanced' (default) splits each photograph into depth layers:
+    look='enhanced' (default) makes the photos more alive: richer colour
+    and contrast, deeper blacks, extra sharpness (`sharpen`, 0 = none)
+    and a soft glow that swells around the bright regions.
+    look='realistic' shows the photographs as they are, with only the
+    breathing and twinkling.
+
+    depth > 0 (off by default) splits each photograph into layers:
       deep  - the faint haze and the sky: dimmer, cooler, less saturated
       mid   - the body of the gas
       near  - the bright cores and ridges: crisp, saturated, glowing
-    plus the stars, which stay sharp and twinkle. Depth is judged from
-    broad brightness (dim = far, bright = near). The layers are stacked
-    back to front, each with its own slow breathing, and the plane of
-    focus drifts between them, so the cores soften a little while the
-    gas behind sharpens, then return. Between nebulae the layers change
-    in turn: the bright cores dissolve first, the gas and the sky
-    cross-fade beneath, and the new cores arrive last.
-    `depth` scales all of that (0 = one flat picture, 1 = default,
-    up to 1.5 = stronger separation).
-
-    look='realistic' shows the photographs as they are, with only the
-    breathing and twinkling.
+    plus the stars. Depth is judged from broad brightness (dim = far,
+    bright = near). The layers are stacked back to front, each with its
+    own slow breathing, the plane of focus drifts between them, and
+    between nebulae they change in turn (cores first out, last in).
+    It is off by default because on the 64x64 panel driven by a Pi 3 at
+    7-bit colour it looked juttery: nearly every pixel is changing
+    brightness all the time, and those changes show as small steps.
+    depth=1 is the full effect, up to 1.5 for stronger separation.
 
     The picture itself holds still by default (drift=0): on a 64x64 panel,
     sliding a sharp photo by fractions of a pixel makes stars and detail
@@ -4355,7 +4357,7 @@ class NebulaMontage(ProceduralAnimation):
 
     def __init__(self, width, height, fps=30, speed=1.0, hold=60.0,
                  fade=30.0, twinkle=1.0, breathe=1.0, look='enhanced',
-                 depth=1.0, drift=0.0, seed=11):
+                 sharpen=0.7, depth=0.0, drift=0.0, seed=11):
         super().__init__(width, height, fps)
         from pathlib import Path
         self.speed = speed
@@ -4364,6 +4366,7 @@ class NebulaMontage(ProceduralAnimation):
         self.twinkle = twinkle
         self.breathe = breathe
         self.enhanced = str(look).lower() != 'realistic'
+        self.sharpen = max(float(sharpen), 0.0) if self.enhanced else 0.0
         self.depth = min(max(float(depth), 0.0), 1.5) if self.enhanced else 0.0
         self.layered = self.depth > 0
         self.drift = max(float(drift), 0.0)
@@ -4413,7 +4416,8 @@ class NebulaMontage(ProceduralAnimation):
             from PIL import Image
             path = self._paths[i]
             key = (str(path), path.stat().st_mtime, self.W2, self.H2,
-                   self._extra_stars, self.enhanced, self.depth, self._seed)
+                   self._extra_stars, self.enhanced, self.sharpen, self.depth,
+                   self._seed)
             pic = NebulaMontage._prepared.get(key)
             if pic is None:
                 im = Image.open(path).convert('RGB')
@@ -4448,7 +4452,13 @@ class NebulaMontage(ProceduralAnimation):
         """One flat picture (look='realistic', or depth=0)."""
         if self.enhanced:
             a = _grade(a, 1.4, 1.12, 1.18)       # deeper blacks, richer colour
+        # Find the stars before sharpening, so that sharpening does not
+        # turn bright specks of gas into extra twinkling "stars".
         mask, _, extra = self._find_stars(a, rng)
+        if self.sharpen > 0:
+            # Unsharp mask: push each pixel away from its neighbourhood
+            # average, which crisps edges and fine structure.
+            a = np.clip(a + self.sharpen * (a - _box_blur(a, 1)), 0.0, 255.0)
         for y, x, col in extra:
             a[y, x] += col
             mask[y, x] = 1.0
