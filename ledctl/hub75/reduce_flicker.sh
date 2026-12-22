@@ -7,9 +7,9 @@
 #     isolcpus=3, but also keep interrupts, timer ticks and RCU callbacks
 #     off it. Interrupts landing on that core are the classic cause of
 #     random rows flashing.
-#  2. Stop periodic background jobs the README names as flicker sources:
-#     network time sync and scheduled maintenance timers (apt, man-db...).
-#     In read-only mode those jobs can't save anything anyway.
+#  2. Stop the scheduled maintenance jobs (apt, man-db...) that the README
+#     names as flicker sources. In read-only mode they can't save anything
+#     anyway. Time sync is left ON: see the note where it is set.
 #  3. Turn off Wi-Fi power saving (its wake-ups cause interrupt bursts).
 #  4. Pin the CPU at full speed while the light box runs (the autostart
 #     service does this), so frequency changes don't shift the timing.
@@ -54,7 +54,14 @@ fi
 grep -qE '^\s*dtparam=audio=off' "$BOOT/config.txt" && echo "Onboard audio is off"
 
 say "Stop periodic background jobs"
-sudo timedatectl set-ntp false || true
+# Time sync stays on. An earlier version of this script turned it off, but a
+# Pi has no clock chip: it restarts from a saved time at every boot, and in
+# read-only mode that saved time never moves on, so the clock drifts away
+# from the real time until HTTPS (git pull) starts rejecting certificates.
+# Syncing is a packet every few minutes, and neither the player nor the
+# matrix library's refresh timing reads the wall clock, so it cannot
+# disturb the picture.
+sudo timedatectl set-ntp true || true
 for t in apt-daily.timer apt-daily-upgrade.timer man-db.timer \
          dpkg-db-backup.timer e2scrub_all.timer fstrim.timer; do
   if systemctl list-unit-files "$t" >/dev/null 2>&1; then

@@ -15,6 +15,10 @@
 #
 # The leading git pull (into RAM when read-only) makes sure this script is
 # itself the latest version before it runs.
+#
+# Every run also makes sure network time sync is on (an earlier
+# reduce_flicker.sh switched it off, which lets the clock drift until
+# HTTPS stops working). The display does not use the wall clock.
 
 set -euo pipefail
 
@@ -70,10 +74,20 @@ print("playlist now:", line)
 PY
 }
 
+# Turn time sync on for the running system and, in read-only mode, on the
+# protected card as well ($1) so that it stays on after a reboot.
+time_sync_on() {
+  sudo timedatectl set-ntp true >/dev/null 2>&1 || true
+  if [[ -n "${1:-}" ]]; then
+    sudo systemctl --root="$1" enable systemd-timesyncd.service >/dev/null 2>&1 || true
+  fi
+}
+
 if grep -q "overlayroot=tmpfs" /proc/cmdline; then
   echo "==> Read-only mode is on: updating the protected SD card directly"
   sudo mount -o remount,rw "$LOWER"
   trap 'sync; sudo mount -o remount,ro "$LOWER" 2>/dev/null || true' EXIT
+  time_sync_on "$LOWER"
   git -C "$LOWER/$REPO_REL" pull --ff-only origin main
   edit_conf "$LOWER/$CONF_REL"
   sync
@@ -83,6 +97,7 @@ if grep -q "overlayroot=tmpfs" /proc/cmdline; then
   sudo reboot
 else
   echo "==> Normal mode: updating in place"
+  time_sync_on
   git -C "$HOME/LB3C" pull --ff-only origin main
   edit_conf "/$CONF_REL"
   sudo systemctl restart lightbox
