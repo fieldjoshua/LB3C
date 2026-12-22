@@ -4294,6 +4294,30 @@ def _grade(a, sat, gain, gamma, tint=(1.0, 1.0, 1.0)):
             * np.array(tint, np.float32)).astype(np.float32)
 
 
+def _turn_hue(a, deg):
+    """Turn every colour of a 0..255 picture `deg` degrees round the colour
+    wheel while keeping each pixel's brightness.
+
+    The turn is a rotation of the chroma plane in YIQ, so luma (Y) is
+    untouched and colours keep their distances from one another: what was
+    opposite stays opposite. A turned colour can land outside what the
+    LEDs can show (a channel below 0 or above 255); rather than clip it,
+    which would change its brightness, that pixel's colour is pulled
+    toward its own grey until it fits."""
+    rgb2yiq = np.array([[0.299, 0.587, 0.114],
+                        [0.596, -0.274, -0.322],
+                        [0.211, -0.523, 0.312]], np.float32)
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    turn = np.array([[1, 0, 0], [0, c, -s], [0, s, c]], np.float32)
+    out = a @ (np.linalg.inv(rgb2yiq) @ turn @ rgb2yiq).T
+    y = (a @ rgb2yiq[0])[..., None]
+    d = out - y
+    with np.errstate(divide='ignore', invalid='ignore'):
+        k = np.where(d > 0, (255.0 - y) / d, np.where(d < 0, -y / d, np.inf))
+    k = np.clip(k.min(axis=-1, keepdims=True), 0.0, 1.0)
+    return np.clip(y + d * k, 0.0, 255.0).astype(np.float32)
+
+
 def _fill_behind(c, known, u):
     """c where known ~ 1, continued smoothly into the area where known ~ 0.
 
@@ -4328,6 +4352,16 @@ class NebulaMontage(ProceduralAnimation):
     look='realistic' shows the photographs as they are, with only the
     breathing and twinkling.
 
+    Each full pass through the nebulae is shown in a different colour
+    scheme: every colour is turned the same amount round the colour
+    wheel, so the colours keep their relationships to one another and
+    every pixel keeps its brightness. `palettes` (default 4) is how many
+    schemes there are before the true colours come round again: with 4,
+    passes 1 to 3 are turned 90, 180 and 270 degrees and pass 4 is back
+    in the true colours. palettes=1 always shows the true colours. The
+    change of scheme happens inside the ordinary fade from the last
+    nebula of one pass to the first of the next.
+
     depth > 0 (off by default) splits each photograph into layers:
       deep  - the faint haze and the sky: dimmer, cooler, less saturated
       mid   - the body of the gas
@@ -4353,11 +4387,12 @@ class NebulaMontage(ProceduralAnimation):
     MARGIN = 1.12        # images are kept this much larger than the frame
     _resume = 0          # next nebula to start on (survives re-creation,
                          # so a playlist picks up where the montage left off)
+    _resume_cycle = 0    # ...and which pass through the nebulae it is on
     _prepared = {}       # processed pictures, so that re-creation is instant
 
     def __init__(self, width, height, fps=30, speed=1.0, hold=60.0,
                  fade=30.0, twinkle=1.0, breathe=1.0, look='enhanced',
-                 sharpen=0.7, depth=0.0, drift=0.0, seed=11):
+                 sharpen=0.7, palettes=4, depth=0.0, drift=0.0, seed=11):
         super().__init__(width, height, fps)
         from pathlib import Path
         self.speed = speed
@@ -4367,6 +4402,7 @@ class NebulaMontage(ProceduralAnimation):
         self.breathe = breathe
         self.enhanced = str(look).lower() != 'realistic'
         self.sharpen = max(float(sharpen), 0.0) if self.enhanced else 0.0
+        self.palettes = max(int(palettes), 1)
         self.depth = min(max(float(depth), 0.0), 1.5) if self.enhanced else 0.0
         self.layered = self.depth > 0
         self.drift = max(float(drift), 0.0)
@@ -4400,24 +4436,29 @@ class NebulaMontage(ProceduralAnimation):
         self.phase = rng.uniform(0, 2 * np.pi, (self.H2, self.W2)).astype(np.float32)
         self._paths = [found[name] for name in names]
         self.n = len(self._paths)
-        self.pics = [None] * self.n
+        self.pics = {}
         self.start = NebulaMontage._resume % self.n
-        self._pic(self.start)
+        self.start_cycle = NebulaMontage._resume_cycle % self.palettes
+        self._pic(self.start, self.start_cycle)
         self._xs = np.arange(width, dtype=np.float32) - (width - 1) / 2.0
         self._ys = np.arange(height, dtype=np.float32) - (height - 1) / 2.0
 
     # -- preparing a picture ------------------------------------------------
 
-    def _pic(self, i):
-        """Picture i, processed on first use. Each one takes a moment on a
-        Pi, so they are prepared one at a time, shortly before they are
-        needed, instead of all at start-up."""
-        if self.pics[i] is None:
+    def _pic(self, i, cycle=0):
+        """Picture i in the colour scheme of pass `cycle`, processed on
+        first use. Each one takes a moment on a Pi, so they are prepared
+        one at a time, shortly before they are needed, instead of all at
+        start-up. The colour turn is done here, once, so it costs nothing
+        per frame."""
+        cycle %= self.palettes
+        if (i, cycle) not in self.pics:
             from PIL import Image
             path = self._paths[i]
+            hue = cycle * 360.0 / self.palettes
             key = (str(path), path.stat().st_mtime, self.W2, self.H2,
                    self._extra_stars, self.enhanced, self.sharpen, self.depth,
-                   self._seed)
+                   self._seed, hue)
             pic = NebulaMontage._prepared.get(key)
             if pic is None:
                 im = Image.open(path).convert('RGB')
@@ -4429,11 +4470,13 @@ class NebulaMontage(ProceduralAnimation):
                 a = np.asarray(im.crop((x0, y0, x0 + self.W2, y0 + self.H2)),
                                dtype=np.float32)
                 a = np.clip((a - 6.0) * (255.0 / 249.0), 0.0, 255.0)   # true black
+                if hue:
+                    a = _turn_hue(a, hue)
                 rng = np.random.default_rng([self._seed, i])
                 pic = self._split(a, rng) if self.layered else self._single(a, rng)
                 NebulaMontage._prepared[key] = pic
-            self.pics[i] = pic
-        return self.pics[i]
+            self.pics[(i, cycle)] = pic
+        return self.pics[(i, cycle)]
 
     def _find_stars(self, pic, rng):
         """(mask, soft local colour): stars are small points much brighter
@@ -4532,9 +4575,8 @@ class NebulaMontage(ProceduralAnimation):
 
     # -- drawing ------------------------------------------------------------
 
-    def _flat(self, i, t):
+    def _flat(self, pic, t):
         """One un-layered picture at time t."""
-        pic = self._pic(i)
         # Twinkle: each star pixel swells and dims on its own slow clock.
         tw = 1.0 + pic['mask'] * (0.55 * self.twinkle) * np.sin(self.rate * t + self.phase)
         # Breathing: a faint brightness swell drifting through the gas.
@@ -4544,9 +4586,9 @@ class NebulaMontage(ProceduralAnimation):
             src = src + pic['glow'] * (0.40 + 0.25 * math.sin(2 * np.pi * t / 41.0))
         return src
 
-    def _layered(self, cur, nxt, p, t):
-        """The layer stack at time t. p is None while a nebula holds, or
-        0..1 through the change from picture `cur` to picture `nxt`."""
+    def _layered(self, A, B, p, t):
+        """The layer stack at time t. p is None while picture A holds, or
+        0..1 through the change from picture A to picture B."""
         b, k = self.breathe, min(self.depth, 1.0)
         # Rack focus: the plane of sharpness drifts from the bright cores
         # (1) back toward the haze (0) and returns, about once a minute.
@@ -4559,13 +4601,11 @@ class NebulaMontage(ProceduralAnimation):
         g_deep = 1.0 + 0.10 * b * math.sin(2 * np.pi * t / 71.0 + 4.0)
         swell = (1.0 + 0.07 * b * np.sin(2 * np.pi * t / 31.0 + self.wave))[..., None]
 
-        A = self._pic(cur)
         if p is None:
             deeps = mids = nears = [(A, 1.0)]
         else:
             # The layers change in turn: bright cores go first, the gas and
             # the sky cross-fade beneath, and the new cores arrive last.
-            B = self._pic(nxt)
             x = float(_smooth((p - 0.25) / 0.5))
             deeps = [(A, 1.0 - x), (B, x)]
             mids = [(A, 1.0 - float(_smooth((p - 0.15) / 0.55))),
@@ -4635,19 +4675,24 @@ class NebulaMontage(ProceduralAnimation):
         slot = self.hold + self.fade
         k = int(t // slot)
         ph = t - k * slot
-        cur = (self.start + k) % self.n
-        nxt = (cur + 1) % self.n
+        shown = self.start + k          # pictures shown since pass 0 began
+        cur, cycle = shown % self.n, self.start_cycle + shown // self.n
+        nxt, nxt_cycle = (shown + 1) % self.n, self.start_cycle + (shown + 1) // self.n
         NebulaMontage._resume = nxt
+        NebulaMontage._resume_cycle = nxt_cycle % self.palettes
         p = (ph - self.hold) / self.fade if ph > self.hold else None
-        if p is None and ph > 1.0:
-            self._pic(nxt)      # get the next picture ready while this one holds
+        A = self._pic(cur, cycle)
+        # Get the next picture ready while this one holds. When the next one
+        # starts a new pass it is in the next colour scheme, so the fade
+        # into it is also the change of scheme.
+        B = self._pic(nxt, nxt_cycle) if (p is not None or ph > 1.0) else None
         if self.layered:
-            frame = self._layered(cur, nxt, p, t)
+            frame = self._layered(A, B, p, t)
         else:
-            frame = self._flat(cur, t)
+            frame = self._flat(A, t)
             if p is not None:
                 a = float(_smooth(p))
-                frame = frame * (1.0 - a) + self._flat(nxt, t) * a
+                frame = frame * (1.0 - a) + self._flat(B, t) * a
         if self.drift > 0:
             frame = self._resample(frame, t)
         if t < 4.0:
