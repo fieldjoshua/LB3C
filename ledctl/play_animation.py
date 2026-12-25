@@ -165,8 +165,24 @@ def main() -> int:
                          "or shows garbage)")
     ap.add_argument("--matrix-brightness", type=int, default=80,
                     help="hub75: panel brightness 1-100 (hardware PWM)")
-    ap.add_argument("--pwm-bits", type=int, default=11)
-    ap.add_argument("--pwm-lsb-ns", type=int, default=130)
+    ap.add_argument("--pwm-bits", type=int, default=11,
+                    help="hub75: colour depth, 1-11. Lower values drop the "
+                         "dimmest brightness steps (at 7 the dim half of the "
+                         "range has only about 24 levels, so slow fades step "
+                         "visibly) and hardly raise the refresh rate; prefer "
+                         "--pwm-dither-bits for that.")
+    ap.add_argument("--pwm-lsb-ns", type=int, default=130,
+                    help="hub75: length of the shortest light pulse, in ns. "
+                         "It sets the refresh-rate ceiling: a row is lit for "
+                         "about 2047 times this per refresh, so 130 allows "
+                         "about 117 Hz on a 64-row panel. Shorter is faster "
+                         "but dimmer once --limit-refresh caps the rate.")
+    ap.add_argument("--pwm-dither-bits", type=int, default=0, choices=[0, 1, 2],
+                    help="hub75: show the lowest 1 or 2 colour bits only in "
+                         "some refreshes. Keeps full colour depth while each "
+                         "refresh takes about half (1) or a quarter (2) as "
+                         "long, so the refresh rate can be raised without "
+                         "lowering --pwm-bits.")
     ap.add_argument("--limit-refresh", type=int, default=0,
                     help="hub75: cap panel refresh Hz (0 = unlimited)")
     ap.add_argument("--show-refresh", action="store_true",
@@ -406,6 +422,7 @@ def main() -> int:
             "brightness": args.matrix_brightness,
             "pwm_bits": args.pwm_bits,
             "pwm_lsb_nanoseconds": args.pwm_lsb_ns,
+            "pwm_dither_bits": args.pwm_dither_bits,
             "limit_refresh_rate_hz": args.limit_refresh,
             "show_refresh_rate": args.show_refresh,
             # Hardware pulsing = steadier, faster refresh. Needs onboard
