@@ -39,6 +39,7 @@ class HUB75Device(OutputDevice):
         self.brightness = hub75_config.get('brightness', 100)
         self.pwm_bits = hub75_config.get('pwm_bits', 11)
         self.pwm_lsb_nanoseconds = hub75_config.get('pwm_lsb_nanoseconds', 130)
+        self.pwm_dither_bits = hub75_config.get('pwm_dither_bits', 0)
         self.limit_refresh_rate_hz = hub75_config.get('limit_refresh_rate_hz', 0)
         self.show_refresh_rate = hub75_config.get('show_refresh_rate', False)
         self.drop_privileges = hub75_config.get('drop_privileges', False)
@@ -79,6 +80,7 @@ class HUB75Device(OutputDevice):
             self.options.brightness = self.brightness
             self.options.pwm_bits = self.pwm_bits
             self.options.pwm_lsb_nanoseconds = self.pwm_lsb_nanoseconds
+            self.options.pwm_dither_bits = int(self.pwm_dither_bits)
             
             # Additional options for performance
             self.options.show_refresh_rate = self.show_refresh_rate
