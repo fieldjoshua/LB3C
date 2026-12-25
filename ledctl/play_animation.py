@@ -67,6 +67,37 @@ def frame_to_rgb_list(
     return [(int(p[0]), int(p[1]), int(p[2])) for p in flat]
 
 
+def timing_report(shown_at: List[float], work_s: List[float],
+                  period: float) -> str:
+    """One line on how evenly frames were delivered (--timing-report).
+
+    gap  = time from one frame reaching the device to the next
+    work = time to prepare one frame and hand it over
+    A frame is counted late when its gap is over 1.5 frame periods, and a
+    stall when it is over 3: those are what show as a hitch in motion.
+    """
+    gaps = [b - a for a, b in zip(shown_at, shown_at[1:])]
+    if not gaps:
+        return "timing: too few frames to report"
+
+    def pct(values, q):
+        s = sorted(values)
+        return s[min(len(s) - 1, int(q * len(s)))]
+
+    ms = 1000.0
+    worst = sorted(range(len(gaps)), key=lambda i: -gaps[i])[:5]
+    worst_txt = " ".join(f"{gaps[i] * ms:.0f}ms@{shown_at[i + 1]:.1f}s"
+                         for i in worst)
+    return (f"timing: frames={len(shown_at)} period_ms={period * ms:.1f} "
+            f"gap_ms median={pct(gaps, 0.5) * ms:.1f} "
+            f"p99={pct(gaps, 0.99) * ms:.1f} max={max(gaps) * ms:.1f} "
+            f"late={sum(g > 1.5 * period for g in gaps)} "
+            f"stalls={sum(g > 3.0 * period for g in gaps)} "
+            f"work_ms median={pct(work_s, 0.5) * ms:.1f} "
+            f"p99={pct(work_s, 0.99) * ms:.1f} max={max(work_s) * ms:.1f} "
+            f"worst_gaps={worst_txt}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("names", nargs="*", metavar="name",
@@ -219,6 +250,13 @@ def main() -> int:
                          "the eye's peak flicker-sensitivity band). Set e.g. "
                          "30 to re-enable dithering of bright regions, 0 for "
                          "classic full sigma-delta.")
+
+    ap.add_argument("--timing-report", action="store_true",
+                    help="when the player stops, print how evenly frames "
+                         "were delivered: the time between frames and the "
+                         "time each took to prepare and send. Used by "
+                         "ledctl/hub75/measure.sh; it changes nothing on "
+                         "the panel.")
 
     ap.add_argument("-v", "--verbose", action="store_true")
 
@@ -480,6 +518,8 @@ def main() -> int:
     frames_sent = 0
     last_report = t0
     sd_err = None  # sigma-delta per-pixel error accumulator (lazy init)
+    shown_at = [] if args.timing_report else None
+    work_s = []
     try:
         while not stop_requested["value"]:
             now = time.monotonic()
@@ -587,6 +627,13 @@ def main() -> int:
                 rgb_data = frame_to_rgb_list(np_frame, applied_brightness)
                 dev.draw_rgb_frame(args.width, args.height, rgb_data)
             frames_sent += 1
+            if shown_at is not None:
+                # When the frame reached the device (for hub75: when the
+                # panel took it, at the end of a refresh) and how long it
+                # took from the start of this loop pass.
+                done = time.monotonic()
+                shown_at.append(done - t0)
+                work_s.append(done - now)
 
             if now - last_report >= 5.0:
                 fps_actual = frames_sent / (now - t0)
@@ -612,6 +659,8 @@ def main() -> int:
         if elapsed > 0:
             print(f"stopped: {frames_sent} frames in {elapsed:.1f}s "
                   f"({frames_sent / elapsed:.1f} fps)")
+        if shown_at is not None:
+            print(timing_report(shown_at, work_s, period), flush=True)
     return 0
 
 
