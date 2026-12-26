@@ -856,7 +856,7 @@ def playlist_check(runner, number):
     # more work per frame: play the first few again to cover that.
     again = min(3, n) if (turned and n > 1) else 0
     rows = (n + again) if n > 1 else 5
-    seconds = int(rows * EACH_S + FADE_S)
+    seconds = int(rows * EACH_S)
     out("settings: %s-bit, %s ns, slowdown %s, cap %s Hz, %s frames a second; "
         "%d animation(s), %g s each, about %.1f minutes"
         % (flag(flags, "--pwm-bits", "11"), flag(flags, "--pwm-lsb-ns", "130"),
@@ -875,7 +875,9 @@ def playlist_check(runner, number):
     for u in us:
         t += u
         if t >= 1.5e6:                  # the first moments are start-up
-            kept.append((int(t / 1e6 // EACH_S), u))
+            # Anything after the last row counts in the last row, so the
+            # result below covers every refresh of the run.
+            kept.append((min(rows - 1, int(t / 1e6 // EACH_S)), u))
     if len(kept) < 50:
         out("  too few refreshes captured (%d): no result" % len(kept))
         report_run(o, e, code, timing=True)
