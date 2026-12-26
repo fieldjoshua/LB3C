@@ -27,8 +27,13 @@
 #                        never checked by eye for wrong pixels.
 # No kernel or boot setting is involved: with the cap on, the longest
 # refresh the system itself caused was 0.16 ms over.
-# Those figures were measured while nebula_montage played. To check every
-# animation in the list below, run:
+# Those figures were measured while nebula_montage played. The cap only
+# holds while the player keeps up: this Pi has 33 ms to draw each frame at
+# 30 fps. Checked with the list below on 26 Dec 2026, diagonal_rain took
+# 97 ms a frame, which showed 12 frames a second and made a third of the
+# refreshes up to 5.5 ms long; rain_ripples fell to 17 frames a second two
+# minutes in. The rain and noise animations were then made 2 to 7 times
+# lighter with the same pictures. To check every animation in the list:
 #   bash ~/LB3C/ledctl/hub75/measure.sh --playlist
 # On an unmodified Bonnet use --hardware-mapping adafruit-hat, and add
 # --no-e if the E jumper is not soldered.

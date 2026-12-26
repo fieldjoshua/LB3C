@@ -265,11 +265,16 @@ def journal_report():
     text = sh(["journalctl", "-u", "lightbox", "-b", "-o", "short-monotonic",
                "--no-pager"], timeout=40)
     starts, fps_pts, other = [], [], []
+    shown = []                              # (since when, which animation)
     for ln in text.splitlines():
         m = re.match(r"^\[\s*([\d.]+)\]\s+\S+\s+[^:]+:\s?(.*)$", ln)
         if not m:
             continue
         t, msg = float(m.group(1)), m.group(2).strip()
+        name = re.match(r"(?:now )?playing '([^']+)'", msg)
+        if name:
+            # The start-up line lists the whole playlist; the first is on.
+            shown.append((t, name.group(1).split(", ")[0]))
         if msg.startswith("playing "):
             starts.append(t)
             fps_pts.append(None)            # frame counter restarts here
@@ -310,6 +315,7 @@ def journal_report():
         if early and late:
             out("  first 3 minutes after power-on: lowest %.1f; after that: "
                 "lowest %.1f" % (min(early), min(late)))
+        by_animation(rates, shown, target)
     else:
         out("no frame-rate lines in the service log")
     seen = []
@@ -322,6 +328,58 @@ def journal_report():
             % (min(len(seen), 8), len(seen)))
         for msg in seen[:8]:
             out("  | " + msg)
+
+
+IN_USE = []     # (animation, steps, median fps, lowest fps, low steps)
+
+
+def by_animation(rates, shown, target):
+    """The service's own frame rate, split by the animation that was on.
+    This is the animations at their real length; some get heavier as they
+    run, which a few seconds each cannot show."""
+    del IN_USE[:]
+    if len(set(n for _, n in shown)) < 2:
+        return
+    per, order = {}, []
+    for t, r in rates:
+        on = [n for since, n in shown if since <= t - 2.5]   # mid-step
+        if not on:
+            continue
+        if on[-1] not in per:
+            per[on[-1]] = []
+            order.append(on[-1])
+        per[on[-1]].append(r)
+    floor = target * 0.97
+    out("frame rate by animation in normal running since power-on (5 s "
+        "steps; the last step of each includes the fade to the next, where "
+        "two are drawn):")
+    row = "  %-24s %11s  %6s  %6s  %s"
+    out(row % ("animation", "time played", "median", "lowest",
+               "steps under %.1f" % floor))
+    for n in order:
+        v = per[n]
+        low = sum(1 for r in v if r < floor)
+        IN_USE.append((n, len(v), pct(v, 0.5), min(v), low))
+        out(row % (n[:24], "%.1f min" % (len(v) * 5 / 60.0),
+                   "%.1f" % pct(v, 0.5), "%.1f" % min(v), low))
+
+
+def in_use_result(fps):
+    """One line on how the animations did in normal running."""
+    if not IN_USE:
+        return ("RESULT, normal running: no per-animation frame rates in "
+                "the service log yet")
+    slow = ["%s (lowest %.1f, %d steps low)" % (n, lo, low)
+            for n, steps, med, lo, low in IN_USE if low >= 3]
+    played = "%d animation(s) played so far since power-on" % len(IN_USE)
+    if not slow:
+        return ("RESULT, normal running: %s, each within 3%% of %g frames a "
+                "second apart from the fades" % (played, fps))
+    more = len(slow) - 8
+    return ("RESULT, normal running: %d of the %s ran below %g frames a "
+            "second for 15 s or more: %s%s"
+            % (len(slow), played, fps, "; ".join(slow[:8]),
+               "; and %d more in the table" % more if more > 0 else ""))
 
 
 def describe_threads(pid, th):
@@ -955,6 +1013,7 @@ def playlist_check(runner, number):
         if not slow else
         "%d of %d rows fell short of %g frames a second or had 3 or more "
         "late frames: %s" % (len(slow), rows, fps, listed(slow))))
+    out(in_use_result(fps))
     if not frames:
         out("  (the player gave no per-animation frame figures)")
 
