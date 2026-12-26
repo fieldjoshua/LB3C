@@ -2048,14 +2048,35 @@ def _build_palette_lut(stops, n=512):
     return lut
 
 
+_LUT_PLANES = {}
+
+
+def _lut_planes(lut):
+    """The (n, 3) palette table as three rows (3, n), made once per table."""
+    hit = _LUT_PLANES.get(id(lut))
+    if hit is None or hit[0] is not lut:
+        if len(_LUT_PLANES) > 64:
+            _LUT_PLANES.clear()
+        hit = _LUT_PLANES[id(lut)] = (lut, np.ascontiguousarray(lut.T))
+    return hit[1]
+
+
 def _map_lut(lut, field):
     """Map a (H, W) field in 0..1 through a cyclic LUT with linear interp."""
     n = lut.shape[0]
     fp = field * n
-    i0 = np.floor(fp).astype(np.int32) % n
-    frac = (fp - np.floor(fp)).astype(np.float32)[..., None]
+    fl = np.floor(fp)
+    i0 = fl.astype(np.int32) % n
+    frac = (fp - fl).astype(np.float32)
     i1 = (i0 + 1) % n
-    return lut[i0] * (1.0 - frac) + lut[i1] * frac
+    if field.ndim != 2:
+        frac = frac[..., None]
+        return lut[i0] * (1.0 - frac) + lut[i1] * frac
+    # Same sums as above, done one colour plane at a time and put back as
+    # r,g,b pixels at the end: about three times quicker, same numbers.
+    planes = _lut_planes(lut)
+    col = planes[:, i0] * (1.0 - frac) + planes[:, i1] * frac
+    return np.ascontiguousarray(col.transpose(1, 2, 0))
 
 
 def _sat_boost(col, amt=1.3):
@@ -2359,8 +2380,11 @@ class _ValueNoise3D:
         self.L = int(L)
         rng = np.random.default_rng(seed)
         self.G = rng.random((self.L, self.L, self.L)).astype(np.float32)
+        self._layers = {}       # (z0, w) -> lattice blended at that depth
 
     def sample(self, x, y, z):
+        if np.ndim(z) == 0:
+            return self._sample_layer(x, y, z)
         L = self.L
         xi = np.floor(x); yi = np.floor(y); zi = np.floor(z)
         xf = (x - xi).astype(np.float32)
@@ -2384,6 +2408,48 @@ class _ValueNoise3D:
         y0_ = x00 * (1 - v) + x10 * v
         y1_ = x01 * (1 - v) + x11 * v
         return (y0_ * (1 - w) + y1_ * w).astype(np.float32)
+
+    def _sample_layer(self, x, y, z):
+        """sample() when z is one number for the whole picture, which is how
+        every animation here calls it (z is time). The two lattice layers
+        either side of z are blended first, into one small table, so each
+        pixel needs 4 lookups and 3 blends instead of 8 and 7. Same values
+        as the general path to within float rounding; about twice as fast,
+        and this is where the noise animations spend most of their time."""
+        L = self.L
+        zi = math.floor(z)
+        zf = np.float32(z - zi)
+        w = zf * zf * (np.float32(3.0) - np.float32(2.0) * zf)
+        z0 = int(zi) % L
+        layer = self._layers.get((z0, float(w)))
+        if layer is None:
+            if len(self._layers) >= 32:
+                self._layers.clear()
+            G = self.G
+            layer = (G[:, :, z0] * (np.float32(1.0) - w)
+                     + G[:, :, (z0 + 1) % L] * w).ravel()
+            self._layers[(z0, float(w))] = layer
+        xi = np.floor(x); yi = np.floor(y)
+        xf = (x - xi).astype(np.float32, copy=False)
+        yf = (y - yi).astype(np.float32, copy=False)
+        u = xf * xf * (3.0 - 2.0 * xf)
+        v = yf * yf * (3.0 - 2.0 * yf)
+        x0 = xi.astype(np.intp); y0 = yi.astype(np.intp)
+        if L & (L - 1) == 0:
+            # L is a power of two: "& (L - 1)" wraps exactly as "% L" does,
+            # negatives included, and is several times quicker.
+            m = L - 1
+            x0 &= m; y0 &= m
+            x1 = x0 + 1; x1 &= m
+            y1 = y0 + 1; y1 &= m
+        else:
+            x0 %= L; y0 %= L
+            x1 = (x0 + 1) % L; y1 = (y0 + 1) % L
+        x0 *= L; x1 *= L
+        um = 1 - u
+        a = layer[x0 + y0] * um + layer[x1 + y0] * u
+        b = layer[x0 + y1] * um + layer[x1 + y1] * u
+        return (a * (1 - v) + b * v).astype(np.float32, copy=False)
 
 
 def _fbm(noise, x, y, z, octaves=4, lac=2.0, gain=0.5):
@@ -3858,6 +3924,8 @@ def _knee(col, knee=170.0):
     overlapping drops get brighter without clipping to white or shifting
     hue. Anything below the knee is untouched (dark space stays dark)."""
     m = col.max(axis=-1, keepdims=True)
+    if not (m > knee).any():            # nothing that bright: nothing to do
+        return col
     over = np.maximum(m - knee, 0.0)
     target = knee + (255.0 - knee) * (1.0 - np.exp(-over / (255.0 - knee)))
     scale = np.where(m > knee, target / np.maximum(m, 1e-6), 1.0)
@@ -3883,13 +3951,42 @@ class _DropEngine:
     Each drop: an optional fall (a soft streak sliding along `fall_dir`),
     an impact flash, then one or two rings expanding at `speed` px/s and
     fading over `life` s. Ring profile is a Gaussian in (distance - radius),
-    so rings are anti-aliased at any sub-pixel position. Rendering is
-    vectorised over all live drops."""
+    so rings are anti-aliased at any sub-pixel position.
+
+    Each drop is drawn only in the small square it can light. Everything a
+    drop draws is a narrow Gaussian, so outside that square it is under a
+    thousandth of one brightness level. Drawing every drop across the whole
+    panel gave the same picture but cost a Pi 3 about 100 ms a frame with
+    60 drops, three times the 33 ms a frame has at 30 fps."""
+
+    # How far a ring, flash or streak reaches, in Gaussian widths. Past
+    # this it is below 1e-6 of its peak and is not drawn.
+    CUT = 3.8
+    # A falling streak's tail is drawn this many pixels behind its head
+    # (it fades as exp(-distance / 2.2), so this is also about 1e-5).
+    TAIL = 26.0
+    # Half-sizes of the squares drops are drawn in. A ring that needs more
+    # than the last one is drawn over the whole panel.
+    SIZES = (4, 6, 8, 10, 12, 14, 17, 20, 24, 28)
+    # exp() of anything below this is taken as exp(-FLOOR), about 1e-13.
+    # Without it the corners of a square give numbers so small that the
+    # processor handles them on a slow path (denormals).
+    FLOOR = 30.0
 
     def __init__(self, width, height, cap, rng):
         self.w, self.h, self.cap, self.rng = width, height, cap, rng
         ys, xs = np.mgrid[0:height, 0:width].astype(np.float32)
         self.xx, self.yy = xs, ys
+        self._px = np.arange(width, dtype=np.float32)
+        self._py = np.arange(height, dtype=np.float32)
+        self._offsets = {k: np.arange(-k, k + 1, dtype=np.float32)
+                         for k in self.SIZES}
+        self._sizes = np.array(self.SIZES, np.float32)
+        self._ksize = np.array(self.SIZES + (0,), np.int64)
+        self._classes = np.arange(len(self.SIZES) + 2)
+        # The drops are added up here, one plane per colour (planes are
+        # several times quicker to fill than interleaved r,g,b pixels).
+        self._acc = np.zeros((3, height, width), np.float32)
         self.x = np.zeros(cap, np.float32); self.y = np.zeros(cap, np.float32)
         self.t_imp = np.full(cap, -1e9, np.float32)
         self.col = np.zeros((cap, 3), np.float32)
@@ -3921,41 +4018,156 @@ class _DropEngine:
         if not live.any():
             return
         idx = np.nonzero(live)[0]
-        a = age[idx][:, None, None]
-        x = self.x[idx][:, None, None]; y = self.y[idx][:, None, None]
-        dx = self.xx[None] - x; dy = self.yy[None] - y
-        d = np.sqrt(dx * dx + dy * dy)
-        life = self.life[idx][:, None, None]
+        a = age[idx]
         landed = a >= 0.0
-        ag = np.maximum(a, 0.0)
-        r = self.speed[idx][:, None, None] * ag
+        acc = self._acc
+        acc.fill(0.0)
+        if landed.any():
+            self._rings(idx[landed], a[landed], acc, flash, max_r)
+        if not landed.all():
+            self._streaks(idx[~landed], -a[~landed], acc)
+        out += acc.transpose(1, 2, 0)
+
+    def _place(self, x, y, kx, ky):
+        """For drops at (x, y) drawn in rectangles of half-size (kx, ky)
+        around the nearest pixel: how far each drop is from that pixel,
+        and where its rectangle goes once cut off at the panel edge."""
+        ix, iy = np.rint(x), np.rint(y)
+        x0 = ix.astype(np.int64) - kx; y0 = iy.astype(np.int64) - ky
+        left = np.maximum(x0, 0); right = np.minimum(x0 + 2 * kx + 1, self.w)
+        top = np.maximum(y0, 0); bottom = np.minimum(y0 + 2 * ky + 1, self.h)
+        where = (top.tolist(), bottom.tolist(), left.tolist(), right.tolist(),
+                 (top - y0).tolist(), (left - x0).tolist())
+        return x - ix, y - iy, where
+
+    @staticmethod
+    def _paste(acc, blk, where, first):
+        """Add the rectangles `blk` (one per drop, three colour planes each;
+        drops `first`... of `where`) into the working picture."""
+        top, bottom, left, right, p, q = where
+        for j in range(len(blk)):
+            i = first + j
+            t, b, l, r = top[i], bottom[i], left[i], right[i]
+            if b > t and r > l:
+                acc[:, t:b, l:r] += blk[j, :, p[i]:p[i] + b - t, q[i]:q[i] + r - l]
+
+    def _rings(self, idx, ag, acc, flash, max_r):
+        """Landed drops: one or two rings and, just after impact, a flash."""
+        r = self.speed[idx] * ag
         if max_r is not None:
             r = np.minimum(r, max_r)
-        fade = np.clip(1.0 - ag / life, 0.0, 1.0) ** 2
+        w = self.width[idx]
+        # The flash is 0.9 wide whatever the ring; +0.5 because a square
+        # is centred on the nearest pixel, not on the drop itself.
+        reach = np.maximum(r + self.CUT * w, self.CUT * 0.9) + 0.5
+        size = np.searchsorted(self._sizes, reach)
+        order = np.argsort(size, kind="stable")     # smallest squares first
+        idx, ag, r, w, size = idx[order], ag[order], r[order], w[order], size[order]
+        amp = self.amp[idx]
+        fade = np.clip(1.0 - ag / self.life[idx], 0.0, 1.0) ** 2
         # Rings thin out as they spread (energy over a growing circle).
-        spread = 1.0 / (1.0 + 0.12 * r)
-        w = self.width[idx][:, None, None]
-        ring = np.exp(-((d - r) / w) ** 2)
-        ring2 = np.exp(-((d - 0.62 * r) / w) ** 2) * self.echo[idx][:, None, None]
-        flash_k = np.exp(-(d / 0.9) ** 2) * np.clip(1.0 - ag / 0.22, 0.0, 1.0) * 1.6 * flash
-        val = (ring + ring2) * fade * spread + flash_k
-        val = np.where(landed, val, 0.0)
-        # Falling streak (before impact): a soft dot with a short tail.
-        falling = ~landed[:, 0, 0]
-        if falling.any():
-            fa = -a[falling]                               # time until impact
-            fs = self.fspeed[idx][falling][:, None, None]
-            fx = self.fdx[idx][falling][:, None, None]
-            fy = self.fdy[idx][falling][:, None, None]
-            hx = x[falling] - fx * fs * fa; hy = y[falling] - fy * fs * fa
-            px = self.xx[None] - hx; py = self.yy[None] - hy
-            along = px * fx + py * fy                       # + = ahead of head
-            perp = px * fy - py * fx
-            tail = np.where(along < 0, np.exp(along / 2.2), np.exp(-(along / 0.7) ** 2))
-            streak = tail * np.exp(-(perp / 0.6) ** 2) * 0.8
-            val[falling] = streak
-        val = val * self.amp[idx][:, None, None]
-        out += np.einsum('nhw,nc->hwc', val.astype(np.float32), self.col[idx])
+        gain = (fade / (1.0 + 0.12 * r) * amp).astype(np.float32)[:, None, None]
+        fl = (np.clip(1.0 - ag / 0.22, 0.0, 1.0) * (1.6 * flash) * amp
+              ).astype(np.float32)
+        echo = self.echo[idx]
+        col = self.col[idx][:, :, None, None]
+        r = r[:, None, None]; w = w[:, None, None]
+        ksize = self._ksize[size]
+        fx, fy, where = self._place(self.x[idx], self.y[idx], ksize, ksize)
+        cuts = np.searchsorted(size, self._classes).tolist()
+        for s in range(len(self.SIZES) + 1):
+            lo, hi = cuts[s], cuts[s + 1]
+            if lo == hi:
+                continue
+            if s == len(self.SIZES):                # too big: whole panel
+                dx = self._px[None, None, :] - self.x[idx[lo:hi], None, None]
+                dy = self._py[None, :, None] - self.y[idx[lo:hi], None, None]
+            else:
+                o = self._offsets[self.SIZES[s]]
+                dx = o[None, None, :] - fx[lo:hi, None, None]
+                dy = o[None, :, None] - fy[lo:hi, None, None]
+            d = dx * dx + dy * dy
+            np.sqrt(d, out=d)                        # distance to the drop
+            val = d - r[lo:hi]
+            val /= w[lo:hi]
+            val *= val
+            np.minimum(val, self.FLOOR, out=val)
+            np.negative(val, out=val)
+            np.exp(val, out=val)                     # the ring
+            if echo[lo:hi].any():
+                u = d - 0.62 * r[lo:hi]
+                u /= w[lo:hi]
+                u *= u
+                np.minimum(u, self.FLOOR, out=u)
+                np.negative(u, out=u)
+                np.exp(u, out=u)                     # the second, inner ring
+                u *= echo[lo:hi, None, None]
+                val += u
+            val *= gain[lo:hi]
+            lit = np.nonzero(fl[lo:hi])[0]
+            if lit.size:
+                u = d[lit] / 0.9
+                u *= u
+                np.minimum(u, self.FLOOR, out=u)
+                np.negative(u, out=u)
+                np.exp(u, out=u)                     # the impact flash
+                u *= fl[lo:hi][lit][:, None, None]
+                val[lit] += u
+            if s == len(self.SIZES):
+                acc += np.einsum('nhw,nc->chw', val, self.col[idx[lo:hi]])
+            else:
+                self._paste(acc, val[:, None] * col[lo:hi], where, lo)
+
+    def _streaks(self, idx, left, acc):
+        """Falling drops (`left` s before impact): a soft dot with a short
+        tail, sliding along the fall direction."""
+        fx, fy = self.fdx[idx], self.fdy[idx]
+        fs = self.fspeed[idx]
+        hx = self.x[idx] - fx * fs * left; hy = self.y[idx] - fy * fs * left
+        amp = (self.amp[idx] * 0.8)[:, None, None]
+        # A streak is drawn from TAIL behind its head to CUT * 0.7 ahead
+        # of it and CUT * 0.6 either side. All the streaks of a frame are
+        # drawn in one rectangle size: the smallest that holds each of
+        # them, centred on the middle of its drawn stretch. (`along` and
+        # `perp` below are in units of the fall direction's length, hence
+        # the divisions by it.)
+        f2 = fx * fx + fy * fy
+        whole = bool((f2 < 1e-12).any())        # no direction: no rectangle
+        f2 = np.maximum(f2, 1e-12)
+        ahead = self.CUT * 0.7
+        half = (ahead + self.TAIL) / 2.0
+        side = self.CUT * 0.6
+        kx = int(math.ceil(float(((np.abs(fx) * half + np.abs(fy) * side) / f2).max()) + 0.5))
+        ky = int(math.ceil(float(((np.abs(fy) * half + np.abs(fx) * side) / f2).max()) + 0.5))
+        mid = (ahead - self.TAIL) / 2.0 / f2
+        ox = fx * mid; oy = fy * mid                 # head -> rectangle centre
+        gx = fx[:, None, None]; gy = fy[:, None, None]
+        if whole or (2 * kx + 1) * (2 * ky + 1) >= self.w * self.h:
+            px = self._px[None, None, :] - hx[:, None, None]
+            py = self._py[None, :, None] - hy[:, None, None]
+            where = None
+        else:
+            dx, dy, where = self._place(hx + ox, hy + oy, kx, ky)
+            px = (np.arange(-kx, kx + 1, dtype=np.float32)[None, None, :]
+                  + (ox - dx)[:, None, None])
+            py = (np.arange(-ky, ky + 1, dtype=np.float32)[None, :, None]
+                  + (oy - dy)[:, None, None])
+        along = px * gx + py * gy                    # + = ahead of the head
+        perp = px * gy - py * gx
+        perp /= 0.6
+        perp *= perp
+        # Tail behind the head, a rounder front ahead of it; times the
+        # falloff to either side, as one exp.
+        e = np.where(along < 0, along / 2.2, -((along / 0.7) ** 2))
+        e -= perp
+        np.maximum(e, -self.FLOOR, out=e)
+        np.exp(e, out=e)
+        e *= amp
+        if where is None:
+            acc += np.einsum('nhw,nc->chw', e, self.col[idx])
+        else:
+            self._paste(acc, e[:, None] * self.col[idx][:, :, None, None],
+                        where, 0)
 
 
 def _poisson(rng, rate, dt):

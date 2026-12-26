@@ -67,6 +67,36 @@ def frame_to_rgb_list(
     return [(int(p[0]), int(p[1]), int(p[2])) for p in flat]
 
 
+def turn_hue(frame: np.ndarray, matrix: np.ndarray,
+             luma: np.ndarray) -> np.ndarray:
+    """Turn every colour of `frame` (H, W, 3; 0..255) round the colour wheel
+    by the rotation in `matrix`, keeping each pixel's brightness.
+
+    A turned colour can land outside what the LEDs can show (a channel < 0
+    or > 255). Instead of clipping, which would change brightness, just that
+    pixel's colour is pulled toward its own grey until it fits, so its luma
+    stays exact. The channel furthest above the grey is the first to reach
+    255 and the one furthest below is the first to reach 0, so those two
+    decide how far to pull: two divisions a pixel instead of six. This runs
+    on every frame once the playlist has gone round once, and on a Pi 3 the
+    six-division version cost 5 to 6 ms of the 33 ms a frame has."""
+    shape = frame.shape
+    src = np.asarray(frame, dtype=np.float32).reshape(-1, 3)
+    out = src @ matrix
+    y = src @ luma
+    d = out
+    d -= y[:, None]                      # each channel's distance from grey
+    up = np.maximum(np.maximum(d[:, 0], d[:, 1]), d[:, 2])
+    down = np.minimum(np.minimum(d[:, 0], d[:, 1]), d[:, 2])
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        k = np.minimum(np.where(up > 0, (255.0 - y) / up, np.inf),
+                       np.where(down < 0, -y / down, np.inf))
+    k = np.clip(k, 0.0, 1.0)
+    d *= k[:, None]
+    d += y[:, None]
+    return np.clip(d, 0.0, 255.0, out=d).reshape(shape)
+
+
 def timing_report(shown_at: List[float], work_s: List[float],
                   period: float) -> str:
     """One line on how evenly frames were delivered (--timing-report).
@@ -456,6 +486,7 @@ def main() -> int:
         c, s_ = np.cos(np.radians(deg)), np.sin(np.radians(deg))
         rot = np.array([[1, 0, 0], [0, c, -s_], [0, s_, c]], dtype=np.float32)
         return (yiq2rgb @ rot @ rgb2yiq).T
+    turned = (0.0, None)  # the colour turn in use and its matrix
     anim_start = 0.0    # wall time (since t0) the current animation began
     nxt = None          # the incoming animation during a crossfade
 
@@ -593,20 +624,9 @@ def main() -> int:
 
             hue = (cycles * args.hue_shift) % 360.0
             if hue:
-                src = np_frame.astype(np.float32)
-                out = src @ hue_matrix(hue)
-                # A turned colour can land outside what the LEDs can show
-                # (a channel < 0 or > 255). Instead of clipping, which would
-                # change brightness, pull just that pixel's colour toward its
-                # own grey until it fits: luma stays exact.
-                y = (src @ rgb2yiq[0])[..., None]
-                d = out - y
-                with np.errstate(divide="ignore", invalid="ignore",
-                                 over="ignore"):
-                    k = np.where(d > 0, (255.0 - y) / d,
-                                 np.where(d < 0, -y / d, np.inf))
-                k = np.clip(k.min(axis=-1, keepdims=True), 0.0, 1.0)
-                np_frame = np.clip(y + d * k, 0.0, 255.0)
+                if hue != turned[0]:        # the same turn for a whole pass
+                    turned = (hue, hue_matrix(hue))
+                np_frame = turn_hue(np_frame, turned[1], rgb2yiq[0])
 
             # Float-output animations (ambient_*) carry sub-8-bit color.
             # Apply brightness in float, then sigma-delta dither to uint8:
