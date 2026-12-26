@@ -12,6 +12,15 @@
 #   ... update.sh --add rain_ripples starfield     add patterns to the playlist
 #   ... update.sh --remove ambient_spiral           take patterns out
 #   ... update.sh --set "a b --device hub75 ..."    replace the whole line
+#   ... update.sh --standard    the standard playlist with the measured panel
+#                               settings (the line in lightbox.default)
+#   ... update.sh --undo        put back the settings from before the last
+#                               change (run it twice to redo)
+#
+# Every run that changes the settings file keeps the file as it was next to
+# it, as lightbox.bak; that is what --undo restores. Every run also brings
+# the explanation at the top of the settings file up to date from
+# lightbox.default, without touching the playlist line.
 #
 # The leading git pull (into RAM when read-only) makes sure this script is
 # itself the latest version before it runs.
@@ -34,6 +43,7 @@ while (( $# )); do
     --add|--remove) MODE="${1#--}"; shift
                     while (( $# )) && [[ "$1" != --* ]]; do NAMES+=("$1"); shift; done ;;
     --set) MODE=set; SET_LINE="${2:?--set needs the full argument line}"; shift 2 ;;
+    --standard|--undo) MODE="${1#--}"; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -46,19 +56,57 @@ if [[ "$MODE" == add ]]; then
   done
 fi
 
-edit_conf() {   # $1 = path of the lightbox config to edit
-  [[ -z "$MODE" ]] && return 0
-  sudo python3 - "$1" "$MODE" "$SET_LINE" "${NAMES[@]}" <<'PY'
-import re, shlex, sys
-path, mode, set_line, names = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+edit_conf() {   # $1 = the lightbox settings file, $2 = lightbox.default
+  sudo python3 - "$1" "$2" "$MODE" "$SET_LINE" "${NAMES[@]}" <<'PY'
+import os, re, shlex, sys
+path, tmpl_path, mode, set_line, names = (sys.argv[1], sys.argv[2],
+                                          sys.argv[3], sys.argv[4], sys.argv[5:])
+PAT = r'^LIGHTBOX_ARGS="(.*)"[ \t]*$'
 text = open(path).read()
-m = re.search(r'^LIGHTBOX_ARGS="(.*)"$', text, re.M)
+m = re.search(PAT, text, re.M)
 if not m:
     sys.exit("no LIGHTBOX_ARGS line in " + path)
+bak = path + ".bak"
+
+
+def save(new):
+    """Write the settings file, keeping the previous one as the way back."""
+    if new == text:
+        return False
+    with open(bak + ".new", "w") as f:
+        f.write(text)
+    with open(path + ".new", "w") as f:
+        f.write(new)
+    os.replace(bak + ".new", bak)
+    os.replace(path + ".new", path)
+    return True
+
+
+if mode == "undo":
+    try:
+        old = open(bak).read()
+    except OSError:
+        sys.exit("nothing to undo: there is no " + bak)
+    om = re.search(PAT, old, re.M)
+    if not om:
+        sys.exit("cannot undo: no LIGHTBOX_ARGS line in " + bak)
+    save(old)
+    print("playlist now:", om.group(0).strip())
+    sys.exit(0)
+
+try:
+    tmpl = open(tmpl_path).read()
+    tm = re.search(PAT, tmpl, re.M)
+except OSError:
+    tmpl, tm = "", None
 args = shlex.split(m.group(1))
 if mode == "set":
     args = shlex.split(set_line)
-else:
+elif mode == "standard":
+    if not tm:
+        sys.exit("no standard playlist found in " + tmpl_path)
+    args = shlex.split(tm.group(1))
+elif mode in ("add", "remove"):
     first_flag = next((i for i, a in enumerate(args) if a.startswith("--")), len(args))
     anims, rest = args[:first_flag], args[first_flag:]
     if mode == "add":
@@ -69,8 +117,20 @@ else:
         sys.exit("that would leave the playlist empty")
     args = anims + rest
 line = 'LIGHTBOX_ARGS="' + " ".join(args) + '"'
-open(path, "w").write(text[:m.start()] + line + text[m.end():])
-print("playlist now:", line)
+if tm:
+    # The explanation above the line comes from the project's copy; any
+    # other setting lines the file has are kept.
+    other = [l for l in text.splitlines()
+             if l.strip() and not l.lstrip().startswith("#")
+             and not re.match(PAT, l)]
+    new = tmpl[:tm.start()] + "".join(l + "\n" for l in other) + line + "\n"
+else:
+    new = text[:m.start()] + line + text[m.end():]
+changed = save(new)
+if mode:
+    print("playlist now:", line)
+elif changed:
+    print("settings file: explanation brought up to date, playlist unchanged")
 PY
 }
 
@@ -89,7 +149,7 @@ if grep -q "overlayroot=tmpfs" /proc/cmdline; then
   trap 'sync; sudo mount -o remount,ro "$LOWER" 2>/dev/null || true' EXIT
   time_sync_on "$LOWER"
   git -C "$LOWER/$REPO_REL" pull --ff-only origin main
-  edit_conf "$LOWER/$CONF_REL"
+  edit_conf "$LOWER/$CONF_REL" "$LOWER/$REPO_REL/ledctl/hub75/lightbox.default"
   sync
   sudo mount -o remount,ro "$LOWER"
   trap - EXIT
@@ -99,7 +159,7 @@ else
   echo "==> Normal mode: updating in place"
   time_sync_on
   git -C "$HOME/LB3C" pull --ff-only origin main
-  edit_conf "/$CONF_REL"
+  edit_conf "/$CONF_REL" "$HOME/LB3C/ledctl/hub75/lightbox.default"
   sudo systemctl restart lightbox
   echo "==> Done - the light box restarted with the update."
 fi
