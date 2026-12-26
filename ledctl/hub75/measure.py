@@ -643,7 +643,7 @@ def refresh_summary(us, skip_s=1.5):
     return lines
 
 
-def text_lines(path, limit=6):
+def text_lines(path, limit=6, width=260):
     """Readable lines of a captured output, without the refresh ticker."""
     try:
         with open(path, "rb") as f:
@@ -656,7 +656,7 @@ def text_lines(path, limit=6):
     for ln in data.decode("utf-8", "replace").splitlines():
         ln = ln.strip()
         if ln and ln not in res:
-            res.append(ln[:260])
+            res.append(ln[:width])
     return res[:limit]
 
 
@@ -822,6 +822,141 @@ def timed_runs(runner, brief):
         report_run(o, e, c)
 
 
+# --- every animation of the playlist ---------------------------------------
+
+EACH_S, FADE_S = 6.0, 2.0   # seconds per animation, and of that the crossfade
+
+
+def playlist_check(runner, number):
+    """Play every animation of the saved playlist for a few seconds with the
+    saved settings, and say for each whether the refresh stayed steady and
+    the frames came on time."""
+    names, flags, from_conf = saved_args()
+    say("%d. EVERY ANIMATION IN THE PLAYLIST (service stopped; every panel "
+        "refresh is timed)" % number)
+    if not from_conf:
+        out("no settings found in %s, using the usual ones" % CONF)
+    if flag(flags, "--device", "arduino") != "hub75":
+        out("the saved settings are not for the HUB75 panel: nothing to check")
+        return
+    if not runner.stop_service():
+        out("could not stop every player: nothing checked")
+        return
+    os.makedirs(WORK, exist_ok=True)
+    n = len(names)
+    try:
+        fps = float(flag(flags, "--fps", "60"))
+    except ValueError:
+        fps = 60.0
+    try:
+        turned = float(flag(flags, "--hue-shift", "0")) != 0.0
+    except ValueError:
+        turned = False
+    # After one pass through the list the player turns the colours, which is
+    # more work per frame: play the first few again to cover that.
+    again = min(3, n) if (turned and n > 1) else 0
+    rows = (n + again) if n > 1 else 5
+    seconds = int(rows * EACH_S + FADE_S)
+    out("settings: %s-bit, %s ns, slowdown %s, cap %s Hz, %s frames a second; "
+        "%d animation(s), %g s each, about %.1f minutes"
+        % (flag(flags, "--pwm-bits", "11"), flag(flags, "--pwm-lsb-ns", "130"),
+           flag(flags, "--gpio-slowdown", "2"),
+           flag(flags, "--limit-refresh", "0"), ("%g" % fps), n, EACH_S,
+           seconds / 60.0))
+    o, e, code = runner.play(
+        "p_playlist", names + flags
+        + ["--show-refresh", "--timing-report", "--timing-every",
+           "%g" % EACH_S, "--each", "%g" % EACH_S, "--fade", "%g" % FADE_S,
+           "--duration", str(seconds)], seconds)
+
+    # Refreshes, by the row (animation) they fell in.
+    us = refresh_times(o)
+    t, kept = 0.0, []
+    for u in us:
+        t += u
+        if t >= 1.5e6:                  # the first moments are start-up
+            kept.append((int(t / 1e6 // EACH_S), u))
+    if len(kept) < 50:
+        out("  too few refreshes captured (%d): no result" % len(kept))
+        report_run(o, e, code, timing=True)
+        return
+    med = pct([u for _, u in kept], 0.5)
+    per = {}
+    for k, u in kept:
+        r = per.setdefault(k, [0, 0, 0.0])
+        r[0] += 1
+        if u - med > 0.02 * med:
+            r[1] += 1
+        r[2] = max(r[2], u - med)
+
+    # Frames, by row, from the player's own report.
+    text = "\n".join(text_lines(o, 4000, width=100000))
+    m = re.search(r"timing_every: seconds=\S+ \S+ (.*)", text)
+    frames = []
+    if m:
+        for item in m.group(1).split():
+            try:
+                a, b, c, d = item.split(",")
+                frames.append((int(a), int(b), float(c), float(d)))
+            except ValueError:
+                frames.append(None)
+
+    if n > 1:
+        out("In the first %g s of each row the animation before it is still "
+            "fading out, so two are being drawn. One late frame at the start "
+            "of a row is that animation being set up." % FADE_S)
+    row = "  %-34s  %6s  %4s  %-17s  %9s  %7s  %s"
+    out(row % ("animation", "frames", "late", "work per frame ms", "refreshes",
+               "over 2%", "longest"))
+    out(row % ("", "", "", "median / longest", "", "long", "over"))
+    want = fps * EACH_S
+    unsteady, slow = [], []
+    for k in range(rows):
+        if n > 1:
+            label = names[k % n] + (" (colours turned)" if k >= n else "")
+        else:
+            label = "%s, %d-%d s" % (names[0], k * EACH_S, (k + 1) * EACH_S)
+        f = frames[k] if k < len(frames) else None
+        r = per.get(k)
+        out(row
+            % (label[:34],
+               f[0] if f else "?", f[1] if f else "?",
+               ("%.1f / %.1f" % (f[2], f[3])) if f else "?",
+               r[0] if r else 0, r[1] if r else "?",
+               ("+%.0f us" % r[2]) if r else "?"))
+        if r and r[1]:
+            unsteady.append("%s (%d, longest +%.0f us)" % (label, r[1], r[2]))
+        if f and (f[0] < 0.95 * want or f[1] >= 3):
+            slow.append("%s (%d of %.0f frames, %d late)"
+                        % (label, f[0], want, f[1]))
+    out("the whole run:")
+    for ln in refresh_summary(us):
+        out(ln)
+    t = re.findall(r"timing: frames=.*", text)
+    out("  player " + (t[-1] if t else "timing: not reported"))
+    err = text_lines(e)
+    if code not in (0, None) or err:
+        out("  exit code %s%s" % (code, "; messages:" if err else ""))
+        for ln in err:
+            out("    | " + ln)
+    def listed(items):
+        more = len(items) - 8
+        return "; ".join(items[:8]) + (
+            "; and %d more in the table" % more if more > 0 else "")
+    out("RESULT, refresh: " + (
+        "steady for every animation (no refresh more than 2%% long; typical "
+        "%.1f Hz)" % (1e6 / med) if not unsteady else
+        "%d of %d rows had refreshes more than 2%% long: %s"
+        % (len(unsteady), rows, listed(unsteady))))
+    out("RESULT, frames: " + (
+        "every animation was shown at the full %g frames a second" % fps
+        if not slow else
+        "%d of %d rows fell short of %g frames a second or had 3 or more "
+        "late frames: %s" % (len(slow), rows, fps, listed(slow))))
+    if not frames:
+        out("  (the player gave no per-animation frame figures)")
+
+
 # --- main ------------------------------------------------------------------
 
 def schedule_later(out_path):
@@ -849,6 +984,9 @@ def main():
     ap.add_argument("--brief", action="store_true",
                     help="the shorter second pass (no system facts, no "
                          "colour-depth runs)")
+    ap.add_argument("--playlist", action="store_true",
+                    help="only check every animation of the saved playlist, "
+                         "a few seconds each, with the saved settings")
     ap.add_argument("--no-runs", action="store_true",
                     help="only look; do not stop the service or play test runs")
     ap.add_argument("--no-later", action="store_true",
@@ -867,20 +1005,34 @@ def main():
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, bail)
 
-    out("LIGHT BOX MEASUREMENT%s, taken %.1f minutes after power-on"
-        % (" (second pass)" if args.brief else "", uptime_s() / 60.0))
+    out("LIGHT BOX %s%s, taken %.1f minutes after power-on"
+        % ("PLAYLIST CHECK" if args.playlist else "MEASUREMENT",
+           " (second pass)" if args.brief else "", uptime_s() / 60.0))
+    if args.playlist:
+        args.brief = args.no_later = True
+        if have("systemctl") and sh(
+                ["systemctl", "is-active", LATER_UNIT + ".timer"]).strip() \
+                == "active":
+            # Two players at once would spoil both measurements.
+            sh(["systemctl", "stop", LATER_UNIT + ".timer"])
+            out("NOTE: a second measurement pass was still waiting to run; "
+                "cancelled it so the two cannot overlap")
     runner = Runner()
     try:
         as_found()
-        if not args.brief:
-            facts()
-        if not args.no_runs:
-            timed_runs(runner, args.brief)
+        if args.playlist:
+            if not args.no_runs:
+                playlist_check(runner, 2)
+        else:
+            if not args.brief:
+                facts()
+            if not args.no_runs:
+                timed_runs(runner, args.brief)
     finally:
         runner.restore()
     if not args.no_runs:
         time.sleep(3)
-        say("4. AFTERWARDS")
+        say("%d. AFTERWARDS" % (3 if args.playlist else 4))
         out("players running again: %d; service: %s"
             % (len(players()),
                sh(["systemctl", "is-active", "lightbox"]).strip() or "?"))
@@ -894,7 +1046,9 @@ def main():
             "about a minute and a half). After that, show the whole report "
             "with:  cat %s" % (round(wait / 60.0), args.out))
     else:
-        out("END OF MEASUREMENT%s" % (" (second pass)" if args.brief else ""))
+        out("END OF %s" % ("PLAYLIST CHECK" if args.playlist else
+                           "MEASUREMENT (second pass)" if args.brief else
+                           "MEASUREMENT"))
     return 0
 
 

@@ -14,6 +14,11 @@
 # and, after the second pass:
 #   cat ~/lightbox-measure.txt
 #
+# To check every animation of the saved playlist instead (six seconds each,
+# with the saved settings; a table says for each whether the refresh stayed
+# steady and the frames came on time):
+#   bash ~/LB3C/ledctl/hub75/measure.sh --playlist
+#
 # Options are passed on to measure.py (--no-runs only looks, --no-later
 # skips the second pass).
 

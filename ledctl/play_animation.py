@@ -98,6 +98,33 @@ def timing_report(shown_at: List[float], work_s: List[float],
             f"worst_gaps={worst_txt}")
 
 
+def timing_slices(shown_at: List[float], work_s: List[float],
+                  period: float, every: float) -> str:
+    """One line with frame delivery per `every` seconds (--timing-every).
+
+    For each slice of the run: frames shown, late frames (gap over 1.5
+    frame periods), and the median and longest work per frame in ms.
+    """
+    slices = {}
+    prev = None
+    for t, w in zip(shown_at, work_s):
+        s = slices.setdefault(int(t // every), [0, 0, []])
+        s[0] += 1
+        if prev is not None and t - prev > 1.5 * period:
+            s[1] += 1
+        s[2].append(w)
+        prev = t
+    parts = []
+    for k in range(max(slices) + 1 if slices else 0):
+        n, late, ws = slices.get(k, [0, 0, []])
+        ws = sorted(ws)
+        med = ws[len(ws) // 2] * 1000.0 if ws else 0.0
+        top = ws[-1] * 1000.0 if ws else 0.0
+        parts.append(f"{n},{late},{med:.1f},{top:.1f}")
+    return (f"timing_every: seconds={every:g} "
+            f"frames,late,work_median_ms,work_max_ms " + " ".join(parts))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("names", nargs="*", metavar="name",
@@ -257,6 +284,12 @@ def main() -> int:
                          "time each took to prepare and send. Used by "
                          "ledctl/hub75/measure.sh; it changes nothing on "
                          "the panel.")
+    ap.add_argument("--timing-every", type=float, default=0.0,
+                    metavar="SECONDS",
+                    help="with --timing-report, also print the frame "
+                         "delivery for each stretch of this many seconds "
+                         "(measure.sh --playlist uses it to tell the "
+                         "animations of a playlist apart)")
 
     ap.add_argument("-v", "--verbose", action="store_true")
 
@@ -568,7 +601,8 @@ def main() -> int:
                 # own grey until it fits: luma stays exact.
                 y = (src @ rgb2yiq[0])[..., None]
                 d = out - y
-                with np.errstate(divide="ignore", invalid="ignore"):
+                with np.errstate(divide="ignore", invalid="ignore",
+                                 over="ignore"):
                     k = np.where(d > 0, (255.0 - y) / d,
                                  np.where(d < 0, -y / d, np.inf))
                 k = np.clip(k.min(axis=-1, keepdims=True), 0.0, 1.0)
@@ -661,6 +695,9 @@ def main() -> int:
                   f"({frames_sent / elapsed:.1f} fps)")
         if shown_at is not None:
             print(timing_report(shown_at, work_s, period), flush=True)
+            if args.timing_every > 0:
+                print(timing_slices(shown_at, work_s, period,
+                                    args.timing_every), flush=True)
     return 0
 
 
