@@ -45,8 +45,8 @@ LATER_AT_S = 30 * 60          # second pass when the box has been on this long
 DEFAULT_NAMES = ["nebula_montage"]
 DEFAULT_FLAGS = shlex.split(
     "--device hub75 --fps 30 --matrix-brightness 100 "
-    "--hardware-mapping adafruit-hat-pwm --gpio-slowdown 3 --pwm-bits 7 "
-    "--pwm-lsb-ns 65 --limit-refresh 150")
+    "--hardware-mapping adafruit-hat-pwm --gpio-slowdown 3 --pwm-bits 11 "
+    "--pwm-lsb-ns 65 --limit-refresh 125")
 
 
 # --- small helpers ---------------------------------------------------------
