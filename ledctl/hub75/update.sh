@@ -69,16 +69,23 @@ if not m:
 bak = path + ".bak"
 
 
+def write(p, content):
+    # Rewrite the file where it is. Writing a new file and renaming it over
+    # the old one looks safer, but in read-only mode the running system
+    # still holds the old file through its overlay, and the card then
+    # refuses to go read-only again ("mount point is busy").
+    with open(p, "w") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def save(new):
     """Write the settings file, keeping the previous one as the way back."""
     if new == text:
         return False
-    with open(bak + ".new", "w") as f:
-        f.write(text)
-    with open(path + ".new", "w") as f:
-        f.write(new)
-    os.replace(bak + ".new", bak)
-    os.replace(path + ".new", path)
+    write(bak, text)
+    write(path, new)
     return True
 
 
@@ -151,7 +158,10 @@ if grep -q "overlayroot=tmpfs" /proc/cmdline; then
   git -C "$LOWER/$REPO_REL" pull --ff-only origin main
   edit_conf "$LOWER/$CONF_REL" "$LOWER/$REPO_REL/ledctl/hub75/lightbox.default"
   sync
-  sudo mount -o remount,ro "$LOWER"
+  # Everything is on the card now. If it will not go read-only again, the
+  # restart below still loads the change and comes up read-only as usual.
+  sudo mount -o remount,ro "$LOWER" 2>/dev/null \
+    || echo "==> (the card stays writable until the restart; everything is saved)"
   trap - EXIT
   echo "==> Saved. Rebooting to load it (about a minute)."
   sudo reboot
