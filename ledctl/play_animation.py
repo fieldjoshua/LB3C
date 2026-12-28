@@ -172,7 +172,9 @@ def main() -> int:
                          "palettes before it repeats). Brightness of every "
                          "pixel is kept, so contrast is unchanged. The change "
                          "happens gradually during the crossfade back to the "
-                         "first animation. Default 0 = off.")
+                         "first animation. Animations that are a picture of "
+                         "something (living_sky) keep their own colours. "
+                         "Default 0 = off.")
     ap.add_argument("--list", action="store_true", help="list available animations")
 
     # Geometry.
@@ -487,6 +489,16 @@ def main() -> int:
         rot = np.array([[1, 0, 0], [0, c, -s_], [0, s_, c]], dtype=np.float32)
         return (yiq2rgb @ rot @ rgb2yiq).T
     turned = (0.0, None)  # the colour turn in use and its matrix
+
+    def turn(frame):
+        """This pass's colour turn on one frame (nothing while it is 0)."""
+        nonlocal turned
+        hue = (cycles * args.hue_shift) % 360.0
+        if not hue:
+            return frame
+        if hue != turned[0]:            # the same turn for a whole pass
+            turned = (hue, hue_matrix(hue))
+        return turn_hue(frame, turned[1], rgb2yiq[0])
     anim_start = 0.0    # wall time (since t0) the current animation began
     nxt = None          # the incoming animation during a crossfade
 
@@ -593,6 +605,9 @@ def main() -> int:
             elapsed = now - t0
             anim_t = (elapsed - anim_start) * args.speed
             np_frame = render(anim, anim_lay, anim_t)
+            # An animation marked TRUE_COLOURS is a picture of something (a
+            # blue sky) and is left out of the colour turn.
+            as_is = getattr(anim, "TRUE_COLOURS", False)
 
             # Several names: hold each for --each seconds, then crossfade
             # into the next one over --fade seconds. Both are rendered during
@@ -610,6 +625,14 @@ def main() -> int:
                     if wraps:
                         cycles = np.floor(cycles) + a
                     incoming = render(nxt, nxt_lay, into * args.speed)
+                    if as_is != getattr(nxt, "TRUE_COLOURS", False):
+                        # Only one of the two takes the colour turn: give
+                        # it its turn before they are mixed.
+                        if as_is:
+                            incoming = turn(incoming)
+                        else:
+                            np_frame = turn(np_frame)
+                        as_is = True
                     np_frame = (np_frame.astype(np.float32) * (1.0 - a)
                                 + incoming.astype(np.float32) * a)
                     if a >= 1.0:
@@ -622,11 +645,8 @@ def main() -> int:
                             print(f"  colours shifted to "
                                   f"{(cycles * args.hue_shift) % 360:.0f} deg")
 
-            hue = (cycles * args.hue_shift) % 360.0
-            if hue:
-                if hue != turned[0]:        # the same turn for a whole pass
-                    turned = (hue, hue_matrix(hue))
-                np_frame = turn_hue(np_frame, turned[1], rgb2yiq[0])
+            if not as_is:
+                np_frame = turn(np_frame)
 
             # Float-output animations (ambient_*) carry sub-8-bit color.
             # Apply brightness in float, then sigma-delta dither to uint8:

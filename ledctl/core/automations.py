@@ -3912,6 +3912,396 @@ class DayToNight(ProceduralAnimation):
         return np.clip(frame, 0.0, 255.0).astype(np.float32)
 
 
+class LivingSky(ProceduralAnimation):
+    """Passing clouds that live through the day. Most of the time: deep blue
+    sky and fluffy white cumulus drifting by. Every so often one of two
+    things happens, and then the ordinary sky comes back:
+
+      evening   the light warms and sinks, the horizon glows, the clouds
+                catch gold and then crimson from below, and the sky goes
+                through violet to black; a moon comes out and lights the
+                clouds that drift past it - thin cloud glows, the densest
+                cloud hides the moon; then dawn: rose, peach, blue again
+      storm     the clouds pile up and darken, the sky bruises plum and
+                the clouds green-grey, lightning flashes inside the clouds
+                and strikes down, and then it clears
+
+    The order is clouds, evening, clouds, storm, and round again, starting
+    in blue sky. In a playlist it carries on from where it left off the
+    last time it was on, so the evening and the storm come round over the
+    passes instead of never (resume=False starts afresh every time).
+
+    Parameters (the player's --param name=value):
+      speed      how fast the clouds drift (1 = normal, 2 = twice as fast)
+      size       how big the clouds are (1 = normal, 2 = twice as big)
+      coverage   more cloud (+0.05) or less (-0.05)
+      texture    how lumpy the clouds' shading is (0 = smooth, 1 = normal)
+      calm       seconds of ordinary clouds before each event (600)
+      night      seconds the evening, night and dawn take (240; 0 = never)
+      storm      seconds a storm takes (100; 0 = never)
+      lightning  brightness of the flashes (0 = none)
+      bolts      share of the strikes that show a bolt (0 = flashes only)
+      moon_x, moon_y   where the moon sits, as fractions of the panel
+      moon_size  the moon's radius in pixels
+      start      seconds into the cycle to begin at (calm = straight to
+                 the evening, 2 * calm + night = straight to the storm)
+
+    How the clouds are made to look solid: each one shades what is behind
+    it as seen from the sun (so by day the tops are white and the bellies
+    blue-grey, and at sunset it is the bases that glow), and small lumps in
+    the cloud catch the light on the side facing it. The noise layers are
+    turned against each other, which keeps its grid from showing.
+    """
+
+    TRUE_COLOURS = True     # the player's --hue-shift leaves this one alone
+
+    SKY = np.array([10, 24, 72], np.float32)          # deep blue, no horizon
+    LIGHT = np.array([255, 255, 255], np.float32)     # sunlit cloud
+    SHADE = np.array([84, 100, 142], np.float32)      # cloud in shadow
+    FAR = np.array([0.84, 0.88, 0.96], np.float32)    # far clouds: dimmer, bluer
+    MOONLIGHT = np.array([205, 218, 245], np.float32)
+    MOON = np.array([240, 244, 252], np.float32)
+    STORM_SKY = np.array([12, 13, 32], np.float32)
+    STORM_LIGHT = np.array([112, 116, 134], np.float32)
+    STORM_SHADE = np.array([20, 22, 34], np.float32)
+    PLUM = np.array([62, 26, 78], np.float32)         # bruise in sky and cloud
+    GREEN = np.array([50, 78, 58], np.float32)        # bruise in the clouds
+
+    # The evening: how far through, sky overhead, sky at the horizon, light
+    # on the clouds, their shade, how much sun is left, and where it comes
+    # from (1 = above, 0 = the side, below 0 = from under the clouds).
+    EVENING = [
+        (0.00, (10, 24, 72), (10, 24, 72), (255, 255, 255), (84, 100, 142), 1.0, 1.0),
+        (0.08, (14, 30, 82), (60, 60, 104), (255, 238, 204), (92, 98, 140), 1.0, 0.7),
+        (0.17, (30, 36, 92), (224, 124, 60), (255, 184, 104), (98, 76, 124), 1.0, 0.0),
+        (0.25, (30, 18, 60), (196, 64, 52), (244, 102, 84), (66, 42, 92), 1.0, -1.0),
+        (0.32, (8, 8, 26), (84, 24, 44), (156, 46, 80), (28, 18, 48), 0.8, -1.0),
+        (0.38, (0, 0, 0), (0, 0, 0), (40, 14, 30), (6, 4, 12), 0.0, -1.0),
+        (0.62, (0, 0, 0), (0, 0, 0), (40, 20, 40), (6, 4, 12), 0.0, -1.0),
+        (0.68, (8, 8, 30), (96, 36, 60), (150, 62, 96), (26, 20, 50), 0.8, -1.0),
+        (0.75, (30, 24, 70), (216, 96, 92), (246, 120, 122), (64, 46, 94), 1.0, -1.0),
+        (0.83, (30, 40, 96), (236, 160, 104), (255, 190, 136), (96, 84, 130), 1.0, 0.0),
+        (0.92, (14, 30, 84), (70, 72, 112), (255, 236, 208), (90, 98, 140), 1.0, 0.7),
+        (1.00, (10, 24, 72), (10, 24, 72), (255, 255, 255), (84, 100, 142), 1.0, 1.0),
+    ]
+
+    # (scale, drift, coverage, max alpha, feather, light strength, octaves,
+    #  the octave that makes the lumps, the two shadow steps as (down,
+    #  across) pixels on a 64-pixel panel, moonlight strength)
+    LAYERS = [
+        (3.0, 0.012, 0.62, 0.80, 0.20, 3.0, 3, 1, ((1, 1), (3, 1)), 0.55),
+        (1.6, 0.052, 0.56, 1.00, 0.13, 4.2, 4, 2, ((2, 1), (5, 2)), 1.00),
+    ]
+    TURN = (0.0, 0.65, 1.35, 2.2)   # each noise octave turned by this (rad)
+    NIGHT_COVER = 0.06              # extra cloud while the moon is out
+
+    _left_off = None        # where the cycle had got to, for the next time
+
+    def __init__(self, width, height, fps=30, speed=1.0, size=1.0,
+                 coverage=0.0, texture=1.0, calm=600.0, night=240.0,
+                 storm=100.0, lightning=1.0, bolts=0.5, moon_x=0.70,
+                 moon_y=0.25, moon_size=3.2, moon_reach=0.30, start=0.0,
+                 resume=True, seed=9):
+        super().__init__(width, height, fps)
+        self.speed = float(speed)
+        self.size = max(0.2, float(size))
+        self.coverage = float(coverage)
+        self.texture = float(texture)
+        self.calm = max(10.0, float(calm))
+        self.night = max(0.0, float(night))
+        self.storm = max(0.0, float(storm))
+        self.lightning = max(0.0, float(lightning))
+        self.bolts = float(bolts)
+        self.cycle = 2.0 * self.calm + self.night + self.storm
+        carried = LivingSky._left_off if resume else None
+        self._t0 = float(start) if carried is None else carried
+        self.noise = _ValueNoise3D(16, seed)
+        xn = np.linspace(0.0, 1.0, width, dtype=np.float32)
+        yn = np.linspace(0.0, 1.0, height, dtype=np.float32)
+        self.xn, self.yn = np.meshgrid(xn, yn)
+
+        # Each octave of each layer on its own turned grid, worked out once.
+        self._grids = []
+        for li, layer in enumerate(self.LAYERS):
+            scale = layer[0] / self.size
+            u = self.xn * scale
+            v = self.yn * (scale * 0.9)
+            grids = []
+            for k in range(layer[6]):
+                f = 2.0 ** k
+                c, s = math.cos(self.TURN[k]), math.sin(self.TURN[k])
+                off = 47.0 * li
+                grids.append((((u * c - v * s) * f + (off + 3.7 * k)),
+                              ((u * s + v * c) * f + (off + 9.1 * k)),
+                              c * f, s * f, f))
+            self._grids.append(grids)
+
+        keys = self.EVENING
+        self._ku = [k[0] for k in keys]
+        self._kv = np.array([list(k[1]) + list(k[2]) + list(k[3]) + list(k[4])
+                             + [k[5], k[6]] for k in keys], np.float32)
+        rows = np.arange(height, dtype=np.float32)
+        self._rows = rows
+        self._cols = np.arange(width, dtype=np.float32)
+        self._glow = (rows / max(1.0, height - 1.0)) ** 1.6   # horizon glow
+
+        # The moon: a small hard-edged disc. Every pixel of it has the same
+        # value, so there is no soft rim for the rounding to flicker on.
+        xx, yy = np.meshgrid(self._cols, rows)
+        mx = round(float(moon_x) * (width - 1))
+        my = round(float(moon_y) * (height - 1))
+        d2 = (xx - mx) ** 2 + (yy - my) ** 2
+        self._moon_px = np.nonzero(d2 <= float(moon_size) ** 2)
+        reach = max(1.6, float(moon_reach) * float(min(width, height)))
+        self._moonlit = np.exp(-d2 / (2.0 * reach ** 2)).astype(np.float32)
+        self._bolt = (None, None)
+
+    def _where(self, p):
+        """How far through the evening (0..1) and through the storm (0..1)
+        the cycle is at `p` seconds; None for whichever is not on."""
+        q = p % self.cycle
+        if q < self.calm:
+            return None, None
+        q -= self.calm
+        if q < self.night:
+            return q / self.night, None
+        q -= self.night
+        if q < self.calm:
+            return None, None
+        return None, (q - self.calm) / self.storm
+
+    def _light(self, u):
+        """The row of the evening table for `u`, blended between rows."""
+        ku = self._ku
+        i = 0
+        while i < len(ku) - 2 and u > ku[i + 1]:
+            i += 1
+        e = np.float32(min(1.0, max(0.0, (u - ku[i]) / (ku[i + 1] - ku[i]))))
+        return self._kv[i] * (np.float32(1.0) - e) + self._kv[i + 1] * e
+
+    def _field(self, li, p):
+        """One cloud layer: its density, and the lumps in it alone."""
+        layer = self.LAYERS[li]
+        d = p * layer[1] * self.speed       # how far this layer has drifted
+        z = p * 0.004                       # the clouds change shape slowly
+        first_lump = layer[7]
+        amp, norm = 1.0, 0.0
+        total = lumps = None
+        for k, (gx, gy, cf, sf, f) in enumerate(self._grids[li]):
+            # The noise repeats every 16 units, so only the remainder of
+            # the drift is added: same picture, and nothing loses precision
+            # however long it has been running.
+            n = self.noise.sample(gx + np.float32((cf * d) % 16.0),
+                                  gy + np.float32((sf * d) % 16.0), z * f)
+            if k:
+                n *= amp
+            total = n if total is None else total + n
+            if k == first_lump:
+                lumps = n
+            norm += amp
+            amp *= 0.5
+        total *= 1.0 / norm
+        return total, lumps, 1.0 / norm
+
+    @staticmethod
+    def _slope(f, ky, kx):
+        """ky * (change down the picture) + kx * (change across it)."""
+        g = np.zeros_like(f)
+        if f.shape[0] > 1:
+            g[1:-1] = f[2:]
+            g[1:-1] -= f[:-2]
+            g[1:-1] *= 0.5 * ky
+            g[0] = (f[1] - f[0]) * ky
+            g[-1] = (f[-1] - f[-2]) * ky
+        if f.shape[1] > 1:
+            g[:, 1:-1] += (f[:, 2:] - f[:, :-2]) * (0.5 * kx)
+            g[:, 0] += (f[:, 1] - f[:, 0]) * kx
+            g[:, -1] += (f[:, -1] - f[:, -2]) * kx
+        return g
+
+    @staticmethod
+    def _cast(th, dy, dx):
+        """out[y, x] = th[y - dy, x - dx], edges held: the cloud standing
+        between each pixel and a light `dy` up and `dx` to the left."""
+        h, w = th.shape
+        out = np.empty_like(th)
+        if dy >= 0:
+            out[dy:, dx:] = th[:h - dy, :w - dx]
+            if dy:
+                out[:dy, dx:] = th[:1, :w - dx]
+        else:
+            out[:h + dy, dx:] = th[-dy:, :w - dx]
+            out[h + dy:, dx:] = th[-1:, :w - dx]
+        if dx:
+            out[:, :dx] = out[:, dx:dx + 1]
+        return out
+
+    def generate_frame(self, time):
+        p = self._t0 + float(time)
+        LivingSky._left_off = p
+        u, v = self._where(p)
+        sstep = PassingClouds._sstep
+        h, w = self.height, self.width
+        top = hor = self.SKY
+        hi, lo = self.LIGHT, self.SHADE
+        sun, elev, moon, S = 1.0, 1.0, 0.0, 0.0
+        if u is not None:
+            k = self._light(u)
+            top, hor, hi, lo = k[0:3], k[3:6], k[6:9], k[9:12]
+            sun, elev = float(k[12]), float(k[13])
+            moon = sstep((u - 0.33) / 0.09) * (1.0 - sstep((u - 0.58) / 0.10))
+        elif v is not None:
+            S = sstep(v / 0.22) * (1.0 - sstep((v - 0.78) / 0.22))
+            s32 = np.float32(S)
+            top = hor = top + (self.STORM_SKY - top) * s32
+            hi = hi + (self.STORM_LIGHT - hi) * s32
+            lo = lo + (self.STORM_SHADE - lo) * s32
+
+        frame = np.empty((3, h, w), np.float32)
+        if hor is top:
+            frame[:] = top[:, None, None]
+        else:
+            frame[:] = (top[:, None] + (hor - top)[:, None]
+                        * self._glow[None, :])[:, :, None]
+        plum = green = None
+        if S > 0.0:
+            # Bruises: slow patches, plum where the field is high (sky and
+            # cloud), green-grey where it is low (cloud only).
+            bf = _fbm(self.noise,
+                      self.xn * 1.5 + np.float32((p * 0.010) % 16.0 + 77.0),
+                      self.yn * 1.5 + 77.0, p * 0.003, 2)
+            plum = np.clip((bf - 0.50) * (S / 0.16), 0.0, S)
+            green = np.clip((0.47 - bf) * (S / 0.16), 0.0, S)
+            frame += (self.PLUM - top)[:, None, None] * (plum * 0.8)[None]
+
+        # Cover comes and goes slowly. A night keeps some cloud about for
+        # the moon to light; a storm piles more on.
+        weather = 0.03 * math.sin(2.0 * math.pi * p / 210.0) * (1.0 - 0.9 * moon) \
+            + self.NIGHT_COVER * moon + 0.12 * S + self.coverage
+        side = 1.0 - min(1.0, abs(elev))            # sun low: light from the side
+        shade_k = 0.34 * min(1.0, abs(elev))
+        below = elev < 0.0
+        mp = self._moon_px
+        through = None
+        cover = None
+        for li, (scale, drift, cov, amax, feather, lightk, octaves,
+                 first_lump, steps, moonk) in enumerate(self.LAYERS):
+            cf, lumps, unit = self._field(li, p)
+            thr = cov - weather
+            a = np.clip((cf - thr) * (2.0 / feather), 0.0, 1.0)
+            a = a * a * (3.0 - 2.0 * a)
+            if amax != 1.0:
+                a *= amax
+
+            # Light: lumps facing the sun are bright...
+            lf = cf if (lumps is None or not self.texture) \
+                else cf + lumps * (1.5 * self.texture * unit)
+            ky = lightk * 1.6 * max(-1.0, min(1.0, elev)) * self.size * h / 64.0
+            kx = lightk * (0.6 + 0.8 * side) * self.size * w / 64.0
+            lit = self._slope(lf, ky, kx)
+            lit += 0.94
+            # ...and cloud behind other cloud, as the sun sees it, is shaded.
+            if shade_k > 0.0:
+                th = np.clip((cf - thr) * (1.0 / (feather * 2.2)), 0.0, 1.0)
+                g = self.size * h / 64.0
+                for dy, dx in steps:
+                    dy = min(h // 2, max(1, round(dy * g)))
+                    dx = min(w // 2, max(1, round(dx * g)))
+                    sh = self._cast(th, -dy if below else dy, dx)
+                    sh *= shade_k
+                    lit -= sh
+            np.clip(lit, 0.0, 1.0, out=lit)
+            hi_l, lo_l = hi * np.float32(sun), lo * np.float32(sun)
+            if li == 0:
+                hi_l, lo_l = hi_l * self.FAR, lo_l * self.FAR
+            cloud = (hi_l - lo_l)[:, None, None] * lit[None]
+            cloud += lo_l[:, None, None]
+
+            if S > 0.0:
+                cloud += (self.GREEN[:, None, None] - cloud) * (green * 0.55)[None]
+                cloud += (self.PLUM[:, None, None] - cloud) * (plum * 0.25)[None]
+
+            if moon > 0.0:
+                # Moonlight gets through thin cloud better than through
+                # dense cloud: near the moon a cloud has a silver rim and a
+                # dimmer heart. `through` is how much of the moon's own
+                # disc the clouds in front of it let past: thin cloud veils
+                # it, the densest hides it.
+                t_ = np.clip((cf - (thr + 0.04)) * (1.0 / 0.20), 0.0, 1.0)
+                trans = 1.0 - t_ * t_ * (3.0 - 2.0 * t_) * 0.72
+                trans *= self._moonlit
+                np.minimum(trans, 0.85 / moonk, out=trans)
+                trans *= moonk * moon
+                cloud += self.MOONLIGHT[:, None, None] * trans[None]
+                d_ = np.clip((cf[mp] - thr) * (1.0 / 0.16), 0.0, 1.0)
+                d_ = 1.0 - d_ * d_ * (3.0 - 2.0 * d_) * amax
+                through = d_ if through is None else through * d_
+
+            cloud -= frame
+            cloud *= a[None]
+            frame += cloud
+            if S > 0.5:
+                cover = a if cover is None else np.maximum(cover, a)
+
+        if moon > 0.0:
+            frame[:, mp[0], mp[1]] += self.MOON[:, None] * (through * np.float32(moon))[None]
+        if cover is not None and self.lightning > 0.0:
+            self._flash(frame, cover, p, S)
+        np.clip(frame, 0.0, 255.0, out=frame)
+        return np.ascontiguousarray(frame.transpose(1, 2, 0))
+
+    def _flash(self, frame, cover, p, S):
+        """Lightning. Every 4 seconds of storm may hold one strike: a glow
+        inside the clouds that crawls sideways, sometimes with a bolt down
+        from it, struck twice a quarter of a second apart and then gone.
+        Strikes start at least 1.4 s apart, so there are never more than
+        two flashes in any one second."""
+        hsh = PassingClouds._hash
+        slot = int(p / 4.0)
+        if hsh(slot * 9.1 + 2.0) >= 0.55:
+            return
+        dt = p - (slot * 4.0 + 2.6 * hsh(slot * 3.3 + 7.0))
+        if not 0.0 <= dt < 0.9:
+            return
+        again = dt - 0.24
+        glow = math.exp(-dt / 0.10)
+        bolt = math.exp(-dt / 0.05)
+        if again > 0.0:
+            glow += 0.6 * math.exp(-again / 0.12)
+            bolt += 0.8 * math.exp(-again / 0.05)
+        power = S * self.lightning
+        wd, ht = self.width, self.height
+        x0 = (0.15 + 0.55 * hsh(slot * 4.3 + 1.0)) * (wd - 1)
+        way = 1.0 if x0 < (wd - 1) * 0.5 else -1.0
+        fx = x0 + way * (0.35 + 0.30 * hsh(slot * 6.7 + 5.0)) * wd * (dt / 0.9)
+        fy = (0.12 + 0.40 * hsh(slot * 2.9 + 3.0)) * (ht - 1)
+        gx = np.exp(-((self._cols - fx) ** 2) / (2.0 * (0.17 * wd) ** 2))
+        gy = np.exp(-((self._rows - fy) ** 2) / (2.0 * (0.20 * ht) ** 2))
+        lift = cover * 0.75
+        lift += 0.25
+        lift *= gy[:, None] * (gx * np.float32(255.0 * 1.1 * glow * power))[None, :]
+        frame += lift[None]
+        # The whole sky answers faintly.
+        frame += (np.array([200, 210, 255], np.float32)
+                  * np.float32(0.10 * glow * power))[:, None, None]
+
+        if bolt * power > 0.04 and hsh(slot * 5.7 + 11.0) < self.bolts:
+            if self._bolt[0] != slot:
+                # A jagged path from the glow down to the bottom edge, the
+                # same for the whole strike.
+                rng = np.random.default_rng(slot)
+                ys = np.arange(int(fy), ht)
+                lean = rng.choice((-0.35, 0.0, 0.35))
+                xs = x0 + np.cumsum(rng.uniform(-1.3, 1.3, ys.size) + lean)
+                xs = np.clip(np.round(xs), 0, wd - 1).astype(np.intp)
+                self._bolt = (slot, (ys, xs))
+            ys, xs = self._bolt[1]
+            b = np.float32(255.0 * min(1.0, bolt * power))
+            frame[:, ys, xs] += b
+            frame[:, ys, np.maximum(xs - 1, 0)] += b * np.float32(0.30)
+            frame[:, ys, np.minimum(xs + 1, wd - 1)] += b * np.float32(0.30)
+
+
 # --- Drops, ripples and stars ----------------------------------------------
 # Point-like animations: sparse events on mostly dark space. Sizes and speeds
 # are in PIXELS (scaled to a 64-pixel-wide reference), not fractions of the
@@ -4961,6 +5351,7 @@ AUTOMATION_REGISTRY = {
     'passing_clouds': PassingClouds,
     'night_clouds': NightClouds,
     'day_to_night': DayToNight,
+    'living_sky': LivingSky,
     'rain_ripples': RainRipples,
     'pin_drops': PinDrops,
     'starfield': Starfield,
