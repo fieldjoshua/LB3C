@@ -3913,8 +3913,8 @@ class DayToNight(ProceduralAnimation):
 
 
 class LivingSky(ProceduralAnimation):
-    """Passing clouds that live through the day. Most of the time: deep blue
-    sky and fluffy white cumulus drifting by. Every so often one of two
+    """Passing clouds that live through the day. Most of the time: blue sky
+    and fluffy white cumulus drifting by. Every so often one of two
     things happens, and then the ordinary sky comes back:
 
       evening   the light warms and sinks, the horizon glows, the clouds
@@ -3934,6 +3934,9 @@ class LivingSky(ProceduralAnimation):
     Parameters (the player's --param name=value):
       speed      how fast the clouds drift (1 = normal, 2 = twice as fast)
       size       how big the clouds are (1 = normal, 2 = twice as big)
+      sky        how light the daytime sky is: 0 = deep navy, 0.5 = normal,
+                 1 = lightest (a lighter sky lights more of the panel, so
+                 it draws more current)
       coverage   more cloud (+0.05) or less (-0.05)
       texture    how lumpy the clouds' shading is (0 = smooth, 1 = normal)
       calm       seconds of ordinary clouds before each event (600)
@@ -3955,9 +3958,16 @@ class LivingSky(ProceduralAnimation):
 
     TRUE_COLOURS = True     # the player's --hue-shift leaves this one alone
 
-    SKY = np.array([10, 24, 72], np.float32)          # deep blue, no horizon
+    # The daytime sky and the colour of cloud in shadow against it, for
+    # sky = 0, 0.25, 0.5, 0.75 and 1. One flat blue, no horizon by day.
+    SKIES = [
+        ((10, 24, 72), (84, 100, 142)),
+        ((18, 52, 128), (96, 114, 158)),
+        ((26, 78, 170), (106, 126, 172)),
+        ((40, 104, 204), (116, 138, 186)),
+        ((64, 136, 232), (128, 150, 198)),
+    ]
     LIGHT = np.array([255, 255, 255], np.float32)     # sunlit cloud
-    SHADE = np.array([84, 100, 142], np.float32)      # cloud in shadow
     FAR = np.array([0.84, 0.88, 0.96], np.float32)    # far clouds: dimmer, bluer
     MOONLIGHT = np.array([205, 218, 245], np.float32)
     MOON = np.array([240, 244, 252], np.float32)
@@ -3969,10 +3979,12 @@ class LivingSky(ProceduralAnimation):
 
     # The evening: how far through, sky overhead, sky at the horizon, light
     # on the clouds, their shade, how much sun is left, and where it comes
-    # from (1 = above, 0 = the side, below 0 = from under the clouds).
+    # from (1 = above, 0 = the side, below 0 = from under the clouds). It
+    # starts and ends in the daytime colours; EDGES are the two rows next
+    # to day (how far through, light on the clouds), whose sky and shade
+    # are mixed from the day's and the neighbouring row's.
+    EDGES = ((0.08, (255, 238, 204)), (0.92, (255, 236, 208)))
     EVENING = [
-        (0.00, (10, 24, 72), (10, 24, 72), (255, 255, 255), (84, 100, 142), 1.0, 1.0),
-        (0.08, (14, 30, 82), (60, 60, 104), (255, 238, 204), (92, 98, 140), 1.0, 0.7),
         (0.17, (30, 36, 92), (224, 124, 60), (255, 184, 104), (98, 76, 124), 1.0, 0.0),
         (0.25, (30, 18, 60), (196, 64, 52), (244, 102, 84), (66, 42, 92), 1.0, -1.0),
         (0.32, (8, 8, 26), (84, 24, 44), (156, 46, 80), (28, 18, 48), 0.8, -1.0),
@@ -3981,8 +3993,6 @@ class LivingSky(ProceduralAnimation):
         (0.68, (8, 8, 30), (96, 36, 60), (150, 62, 96), (26, 20, 50), 0.8, -1.0),
         (0.75, (30, 24, 70), (216, 96, 92), (246, 120, 122), (64, 46, 94), 1.0, -1.0),
         (0.83, (30, 40, 96), (236, 160, 104), (255, 190, 136), (96, 84, 130), 1.0, 0.0),
-        (0.92, (14, 30, 84), (70, 72, 112), (255, 236, 208), (90, 98, 140), 1.0, 0.7),
-        (1.00, (10, 24, 72), (10, 24, 72), (255, 255, 255), (84, 100, 142), 1.0, 1.0),
     ]
 
     # (scale, drift, coverage, max alpha, feather, light strength, octaves,
@@ -3997,7 +4007,7 @@ class LivingSky(ProceduralAnimation):
 
     _left_off = None        # where the cycle had got to, for the next time
 
-    def __init__(self, width, height, fps=30, speed=1.0, size=1.0,
+    def __init__(self, width, height, fps=30, speed=1.0, size=1.0, sky=0.5,
                  coverage=0.0, texture=1.0, calm=600.0, night=240.0,
                  storm=100.0, lightning=1.0, bolts=0.5, moon_x=0.70,
                  moon_y=0.25, moon_size=3.2, moon_reach=0.30, start=0.0,
@@ -4005,6 +4015,10 @@ class LivingSky(ProceduralAnimation):
         super().__init__(width, height, fps)
         self.speed = float(speed)
         self.size = max(0.2, float(size))
+        at = min(1.0, max(0.0, float(sky))) * (len(self.SKIES) - 1)
+        i = min(len(self.SKIES) - 2, int(at))
+        both = np.array(self.SKIES[i:i + 2], np.float32)       # (2, 2, 3)
+        self._sky, self._shade = both[0] + (both[1] - both[0]) * np.float32(at - i)
         self.coverage = float(coverage)
         self.texture = float(texture)
         self.calm = max(10.0, float(calm))
@@ -4036,10 +4050,22 @@ class LivingSky(ProceduralAnimation):
                               c * f, s * f, f))
             self._grids.append(grids)
 
-        keys = self.EVENING
-        self._ku = [k[0] for k in keys]
-        self._kv = np.array([list(k[1]) + list(k[2]) + list(k[3]) + list(k[4])
-                             + [k[5], k[6]] for k in keys], np.float32)
+        day = np.concatenate([self._sky, self._sky, self.LIGHT, self._shade,
+                              np.array([1.0, 1.0], np.float32)])
+        table = [np.array(list(k[1]) + list(k[2]) + list(k[3]) + list(k[4])
+                          + [k[5], k[6]], np.float32) for k in self.EVENING]
+        edges = []
+        for (_, light), near in zip(self.EDGES, (table[0], table[-1])):
+            e = day.copy()
+            e[0:3] += (near[0:3] - day[0:3]) * 0.5        # sky overhead
+            e[3:6] += (near[3:6] - day[3:6]) * 0.25       # sky at the horizon
+            e[6:9] = light
+            e[9:12] += (near[9:12] - day[9:12]) * 0.35    # cloud shade
+            e[13] = 0.7
+            edges.append(e)
+        self._ku = [0.0, self.EDGES[0][0]] + [k[0] for k in self.EVENING] \
+            + [self.EDGES[1][0], 1.0]
+        self._kv = np.array([day, edges[0]] + table + [edges[1], day], np.float32)
         rows = np.arange(height, dtype=np.float32)
         self._rows = rows
         self._cols = np.arange(width, dtype=np.float32)
@@ -4142,8 +4168,8 @@ class LivingSky(ProceduralAnimation):
         u, v = self._where(p)
         sstep = PassingClouds._sstep
         h, w = self.height, self.width
-        top = hor = self.SKY
-        hi, lo = self.LIGHT, self.SHADE
+        top = hor = self._sky
+        hi, lo = self.LIGHT, self._shade
         sun, elev, moon, S = 1.0, 1.0, 0.0, 0.0
         if u is not None:
             k = self._light(u)
