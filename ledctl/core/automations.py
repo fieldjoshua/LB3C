@@ -3948,6 +3948,15 @@ class LivingSky(ProceduralAnimation):
       moon_size  the moon's radius in pixels
       start      seconds into the cycle to begin at (calm = straight to
                  the evening, 2 * calm + night = straight to the storm)
+      seed       which clouds: 0 = different ones every time the player
+                 starts, any other number = the same ones every time
+
+    Drawing the clouds is most of the work, and they move slowly, so they
+    are not drawn afresh for every frame. The sky is drawn GLIDE seconds
+    apart, a little ahead of time and a slice per frame, and the frames
+    in between glide from one drawing to the next. That is within about 3
+    levels of 255 of drawing every frame, for a fraction of the work, and
+    the work is spread evenly. Only lightning is drawn live.
 
     How the clouds are made to look solid: each one shades what is behind
     it as seen from the sun (so by day the tops are white and the bellies
@@ -4005,13 +4014,16 @@ class LivingSky(ProceduralAnimation):
     TURN = (0.0, 0.65, 1.35, 2.2)   # each noise octave turned by this (rad)
     NIGHT_COVER = 0.06              # extra cloud while the moon is out
 
+    GLIDE = 1.0 / 6.0               # seconds between drawings of the sky
+
     _left_off = None        # where the cycle had got to, for the next time
+    _clouds_from = None     # where in the weather this run of the player began
 
     def __init__(self, width, height, fps=30, speed=1.0, size=1.0, sky=0.5,
                  coverage=0.0, texture=1.0, calm=600.0, night=240.0,
                  storm=100.0, lightning=1.0, bolts=0.5, moon_x=0.70,
                  moon_y=0.25, moon_size=3.2, moon_reach=0.30, start=0.0,
-                 resume=True, seed=9):
+                 resume=True, seed=0):
         super().__init__(width, height, fps)
         self.speed = float(speed)
         self.size = max(0.2, float(size))
@@ -4029,7 +4041,19 @@ class LivingSky(ProceduralAnimation):
         self.cycle = 2.0 * self.calm + self.night + self.storm
         carried = LivingSky._left_off if resume else None
         self._t0 = float(start) if carried is None else carried
-        self.noise = _ValueNoise3D(16, seed)
+        # Different clouds each time: the same noise, joined at a random
+        # moment of its (endless) drift, so they are as many and as big.
+        self.noise = _ValueNoise3D(16, int(seed) or 9)
+        if LivingSky._clouds_from is None:
+            LivingSky._clouds_from = float(np.random.default_rng().uniform(0.0, 1e6))
+        self._from = 0.0 if int(seed) else LivingSky._clouds_from
+        # Faster clouds need drawing more often; past about one drawing a
+        # frame there is nothing left to glide between.
+        self._gap = self.GLIDE / max(1.0, abs(self.speed))
+        self._live = self._gap * self.fps < 1.5
+        self._at = None         # which gap the two drawings in hand span
+        # _paint pauses once per octave, once per layer, and twice more.
+        self._slices = 2 + sum(1 + layer[6] for layer in self.LAYERS)
         xn = np.linspace(0.0, 1.0, width, dtype=np.float32)
         yn = np.linspace(0.0, 1.0, height, dtype=np.float32)
         self.xn, self.yn = np.meshgrid(xn, yn)
@@ -4106,8 +4130,10 @@ class LivingSky(ProceduralAnimation):
         return self._kv[i] * (np.float32(1.0) - e) + self._kv[i + 1] * e
 
     def _field(self, li, p):
-        """One cloud layer: its density, and the lumps in it alone."""
+        """One cloud layer: its density, and the lumps in it alone. A
+        generator: it pauses after each octave (see _paint)."""
         layer = self.LAYERS[li]
+        p += self._from
         d = p * layer[1] * self.speed       # how far this layer has drifted
         z = p * 0.004                       # the clouds change shape slowly
         first_lump = layer[7]
@@ -4126,6 +4152,7 @@ class LivingSky(ProceduralAnimation):
                 lumps = n
             norm += amp
             amp *= 0.5
+            yield
         total *= 1.0 / norm
         return total, lumps, 1.0 / norm
 
@@ -4165,6 +4192,54 @@ class LivingSky(ProceduralAnimation):
     def generate_frame(self, time):
         p = self._t0 + float(time)
         LivingSky._left_off = p
+        if self._live:
+            frame, cover = self._draw(self._paint(p))
+        else:
+            i = math.floor(p / self._gap)
+            f = p / self._gap - i
+            if i != self._at:
+                if self._at is not None and i == self._at + 1:
+                    self._a = self._b
+                    self._b = self._made or self._draw(self._ahead)
+                else:                       # the first frame, or a jump
+                    self._a = self._draw(self._paint(i * self._gap))
+                    self._b = self._draw(self._paint((i + 1) * self._gap))
+                self._diff = self._b[0] - self._a[0]
+                self._at = i
+                self._ahead = self._paint((i + 2) * self._gap)
+                self._made, self._done = None, 0
+            # This frame's slice of the drawing after next, so that it is
+            # done by the time it is wanted.
+            due = (f + 1.0 / (self._gap * self.fps)) * self._slices
+            while self._made is None and self._done < due:
+                self._made = next(self._ahead)
+                self._done += 1
+            frame = self._diff * np.float32(f)
+            frame += self._a[0]
+            cover = self._a[1]
+        if cover is not None and self.lightning > 0.0:
+            v = self._where(p)[1]
+            if v is not None:
+                S = self._storminess(v)
+                if self._flash(frame.transpose(2, 0, 1), cover, p, S):
+                    np.clip(frame, 0.0, 255.0, out=frame)
+        return frame
+
+    @staticmethod
+    def _storminess(v):
+        """How much of a storm it is (0..1), `v` of the way through it."""
+        sstep = PassingClouds._sstep
+        return sstep(v / 0.22) * (1.0 - sstep((v - 0.78) / 0.22))
+
+    def _draw(self, painting):
+        """Carry a painting through to its end and return what it made."""
+        return next(made for made in painting if made is not None)
+
+    def _paint(self, p):
+        """The sky at `p` seconds, without lightning: a generator that
+        pauses (yields None) after each slice of the work and at the end
+        yields the picture and how much cloud covers each pixel (the
+        latter only in a storm, for the lightning)."""
         u, v = self._where(p)
         sstep = PassingClouds._sstep
         h, w = self.height, self.width
@@ -4177,7 +4252,7 @@ class LivingSky(ProceduralAnimation):
             sun, elev = float(k[12]), float(k[13])
             moon = sstep((u - 0.33) / 0.09) * (1.0 - sstep((u - 0.58) / 0.10))
         elif v is not None:
-            S = sstep(v / 0.22) * (1.0 - sstep((v - 0.78) / 0.22))
+            S = self._storminess(v)
             s32 = np.float32(S)
             top = hor = top + (self.STORM_SKY - top) * s32
             hi = hi + (self.STORM_LIGHT - hi) * s32
@@ -4199,6 +4274,7 @@ class LivingSky(ProceduralAnimation):
             plum = np.clip((bf - 0.50) * (S / 0.16), 0.0, S)
             green = np.clip((0.47 - bf) * (S / 0.16), 0.0, S)
             frame += (self.PLUM - top)[:, None, None] * (plum * 0.8)[None]
+        yield
 
         # Cover comes and goes slowly. A night keeps some cloud about for
         # the moon to light; a storm piles more on.
@@ -4212,7 +4288,7 @@ class LivingSky(ProceduralAnimation):
         cover = None
         for li, (scale, drift, cov, amax, feather, lightk, octaves,
                  first_lump, steps, moonk) in enumerate(self.LAYERS):
-            cf, lumps, unit = self._field(li, p)
+            cf, lumps, unit = yield from self._field(li, p)
             thr = cov - weather
             a = np.clip((cf - thr) * (2.0 / feather), 0.0, 1.0)
             a = a * a * (3.0 - 2.0 * a)
@@ -4268,27 +4344,26 @@ class LivingSky(ProceduralAnimation):
             frame += cloud
             if S > 0.5:
                 cover = a if cover is None else np.maximum(cover, a)
+            yield
 
         if moon > 0.0:
             frame[:, mp[0], mp[1]] += self.MOON[:, None] * (through * np.float32(moon))[None]
-        if cover is not None and self.lightning > 0.0:
-            self._flash(frame, cover, p, S)
         np.clip(frame, 0.0, 255.0, out=frame)
-        return np.ascontiguousarray(frame.transpose(1, 2, 0))
+        yield np.ascontiguousarray(frame.transpose(1, 2, 0)), cover
 
     def _flash(self, frame, cover, p, S):
         """Lightning. Every 4 seconds of storm may hold one strike: a glow
         inside the clouds that crawls sideways, sometimes with a bolt down
         from it, struck twice a quarter of a second apart and then gone.
         Strikes start at least 1.4 s apart, so there are never more than
-        two flashes in any one second."""
+        two flashes in any one second. Says whether it drew anything."""
         hsh = PassingClouds._hash
         slot = int(p / 4.0)
         if hsh(slot * 9.1 + 2.0) >= 0.55:
-            return
+            return False
         dt = p - (slot * 4.0 + 2.6 * hsh(slot * 3.3 + 7.0))
         if not 0.0 <= dt < 0.9:
-            return
+            return False
         again = dt - 0.24
         glow = math.exp(-dt / 0.10)
         bolt = math.exp(-dt / 0.05)
@@ -4326,6 +4401,7 @@ class LivingSky(ProceduralAnimation):
             frame[:, ys, xs] += b
             frame[:, ys, np.maximum(xs - 1, 0)] += b * np.float32(0.30)
             frame[:, ys, np.minimum(xs + 1, wd - 1)] += b * np.float32(0.30)
+        return True
 
 
 # --- Drops, ripples and stars ----------------------------------------------

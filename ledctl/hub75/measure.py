@@ -304,6 +304,7 @@ def journal_report():
         vals = [r for _, r in rates]
         target = pct(vals, 0.5)
         low = [(t, r) for t, r in rates if r < target * 0.97]
+        LOW_STEPS[:] = low
         out("frame rate per 5 s step since boot: %d steps, median %.1f, "
             "lowest %.1f; steps more than 3%% low: %d"
             % (len(vals), target, min(vals), len(low)))
@@ -331,6 +332,7 @@ def journal_report():
 
 
 IN_USE = []     # (animation, steps, median fps, lowest fps, low steps)
+LOW_STEPS = []  # (seconds after power-on, fps) of every slow 5 s step
 
 
 def by_animation(rates, shown, target):
@@ -509,6 +511,52 @@ def as_found():
            "the cores while the service plays" if pl
            else "the cores (no player running)")
     return pl
+
+
+def voltage_drops():
+    """When the kernel saw the supply sag, as (from, to) in seconds after
+    power-on (it looks every 2 s; `to` is None while it lasts), or None if
+    this system keeps no such record."""
+    names = glob.glob("/sys/class/hwmon/hwmon*/name")
+    if not any(read(n).strip() == "rpi_volt" for n in names):
+        return None
+    drops = []
+    for ln in sh(["dmesg"]).splitlines():
+        m = re.match(r"^\[\s*([\d.]+)\].*(Undervoltage detected|"
+                     r"Voltage normalised)", ln)
+        if not m:
+            continue
+        t = float(m.group(1))
+        if m.group(2).startswith("Under"):
+            drops.append((t, None))
+        elif drops and drops[-1][1] is None:
+            drops[-1] = (drops[-1][0], t)
+    return drops
+
+
+def power_report():
+    """The supply: every voltage drop since power-on, and whether the slow
+    moments in the service log fall inside them."""
+    if have("vcgencmd"):
+        out("now: %s" % ", ".join(
+            sh(["vcgencmd"] + c.split()).strip() for c in
+            ("get_throttled", "measure_clock arm", "measure_temp")))
+    drops = voltage_drops()
+    if drops is None:
+        out("RESULT, power: this system keeps no record of voltage drops")
+        return
+    if not drops:
+        out("RESULT, power: no voltage drop since power-on")
+        return
+    out("voltage drops, seconds after power-on: " + " ".join(
+        "%.0f-%s" % (a, "now" if b is None else "%.0f" % b)
+        for a, b in drops[-40:]))
+    # A step stamped t covers the 5 seconds before it.
+    hit = sum(any(a - 2.0 <= t and (b is None or b >= t - 5.0)
+                  for a, b in drops) for t, _ in LOW_STEPS)
+    out("RESULT, power: the voltage dropped %d time(s) since power-on, last "
+        "at %.0f s; %d of the %d slow 5 s steps were during a drop"
+        % (len(drops), drops[-1][0], hit, len(LOW_STEPS)))
 
 
 # --- section: system facts -------------------------------------------------
@@ -1097,6 +1145,7 @@ def main():
         out("players running again: %d; service: %s"
             % (len(players()),
                sh(["systemctl", "is-active", "lightbox"]).strip() or "?"))
+        power_report()
     wait = None
     if not (args.brief or args.no_later or args.no_runs):
         wait = schedule_later(args.out)
